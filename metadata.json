@@ -1,0 +1,8 @@
+{
+  "name": "КОРТ 3D",
+  "description": "Мобильная 3D-игра про уличный баскетбол на закате с честной физикой, живой сеткой и управлением свайпом.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

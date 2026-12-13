@@ -1,0 +1,94 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #141828;
+    color: #f8fafc;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    touch-action: none;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  canvas {
+    display: block;
+    touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-display {
+  font-family: "Barlow Condensed", "Plus Jakarta Sans", sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.safe-top {
+  padding-top: max(10px, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+
+.safe-x {
+  padding-left: max(14px, env(safe-area-inset-left));
+  padding-right: max(14px, env(safe-area-inset-right));
+}
+
+@keyframes float-swipe {
+  0%,
+  100% {
+    transform: translateY(0px);
+    opacity: 0.78;
+  }
+  50% {
+    transform: translateY(-16px);
+    opacity: 1;
+  }
+}
+
+.animate-swipe-hint {
+  animation: float-swipe 1.45s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes pop-callout {
+  0% {
+    transform: translate(-50%, 6px) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    transform: translate(-50%, -6px) scale(1.06);
+    opacity: 1;
+  }
+  80% {
+    transform: translate(-50%, -26px) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -40px) scale(0.94);
+    opacity: 0;
+  }
+}
+
+.animate-callout {
+  animation: pop-callout 1.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-swipe-hint,
+  .animate-callout {
+    animation: none;
+  }
+}
