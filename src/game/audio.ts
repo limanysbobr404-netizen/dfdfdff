@@ -612,6 +612,29 @@ class CourtAudioEngine {
     osc.stop(now + 0.18);
   }
 
+  public playChallengeUnlock(): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.unlocked) return;
+    const now = this.ctx.currentTime;
+    const chord = [523.25, 659.25, 783.99, 1046.5];
+    chord.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const t = now + idx * 0.065;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.14, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
+  }
+
   public dispose(): void {
     try {
       this.windNode?.stop();

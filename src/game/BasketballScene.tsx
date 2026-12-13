@@ -14,17 +14,32 @@ import {
   stepBallPhysics,
 } from './physics';
 import {
+  BALL_SKINS,
   JERSEY_KITS,
+  RIVAL_KIT_CONFIG,
+  createBallSkinTexture,
   createCityWindowsTexture,
+  createCourtSkyEquirectTexture,
+  createCourtSurfaceTexture,
   createPlayerKitTextures,
   loadLocalPbrTextures,
+  type PlayerKitTextures,
 } from './textures';
 import { createPlayerRig, type KitAppearance } from './playerModel';
-import { PlayerAnimator, applyPlayerPoseToRig } from './playerAnimator';
 import {
+  createGltfCharacterRig,
+  loadHumanoidGltfTemplate,
+  resolveKitColorsFromAppearance,
+  resolveKitColorsFromConfig,
+  type GltfCharacterRig,
+} from './gltfCharacter';
+import { PlayerAnimator, applyPlayerPoseToRig, computeFacingYaw } from './playerAnimator';
+import {
+  COURT_MOVE_BOUNDS,
   createMovementState,
   getContextualActionKind,
   getShotZonePoints,
+  resolveCourtCollisions,
   selectContextualFint,
   stepMovement,
   stickToWorldDirection,
@@ -38,13 +53,54 @@ import {
   evaluateShotMeter,
   type ShotMeterEval,
 } from './shotMeter';
+import {
+  createDefenderBrain,
+  evaluateShotContest,
+  notifyDefenderOfPumpFake,
+  notifyDefenderOfShot,
+  stepDefenderAI,
+  tryTriggerAnkleBreaker,
+} from './defenderAI';
+import {
+  CHECK_BALL_DEFENSE_POS,
+  CHECK_BALL_OFFENSE_POS,
+  applyMatchTurnover,
+  createMatch1v1State,
+  recordMatchBasket,
+  resetShotClockOnRimHit,
+  stepMatchClock,
+  updateClearStatus,
+  type Match1v1State,
+} from './matchState';
+import { COURT_CONFIGS } from './courts';
+import {
+  REPLAY_CAPACITY,
+  REPLAY_PLAYBACK_SPEED,
+  captureHighlightClip,
+  clearReplayBuffer,
+  copyPoseInto,
+  createReplayBuffer,
+  createReplayFrameSlot,
+  recordReplayFrame,
+  sampleReplayClip,
+  type CapturedReplayClip,
+} from './replayBuffer';
 import { courtAudio, triggerHaptic } from './audio';
 import type {
   ActionButtonKind,
+  BallSkinId,
   CameraViewMode,
+  ContestLevel,
+  CourtId,
+  DifficultyLevel,
+  GameMode,
   GameState,
   GraphicsQuality,
   JerseyKitId,
+  MatchTargetPoints,
+  PlayerCustomization,
+  PossessionOwner,
+  ReplayHighlightKind,
   ShotResultKind,
   ShotTimingGrade,
   Vec3,
@@ -83,6 +139,7 @@ const VignetteGradeShader = {
 };
 
 export interface SceneShotOutcome {
+  scorer: PossessionOwner;
   result: ShotResultKind;
   zonePoints: 2 | 3;
   styleBonus: boolean;
@@ -113,6 +170,37 @@ export interface SceneHudPatch {
   hasBall: boolean;
   crossoverStyleActive: boolean;
   stamina: number;
+  contestLevel: ContestLevel;
+  ankleBreakerBuff: boolean;
+}
+
+export interface SceneMatchPatch {
+  playerScore: number;
+  cpuScore: number;
+  shotClock: number;
+  possession: PossessionOwner;
+  needsClear: boolean;
+  checkBallActive: boolean;
+  blocks: number;
+  steals: number;
+  ankleBreakers: number;
+  showDefenseHint: boolean;
+  winner: PossessionOwner | null;
+}
+
+export interface SceneCalloutEvent {
+  kind:
+    | 'block'
+    | 'steal'
+    | 'ankle_breaker'
+    | 'need_clear'
+    | 'cleared'
+    | 'check_ball'
+    | 'shot_clock'
+    | 'cpu_score';
+  title: string;
+  subtitle?: string;
+  screenPos: { x: number; y: number };
 }
 
 export interface SceneControllerHandle {
@@ -135,19 +223,32 @@ export interface SceneControllerHandle {
 
 export interface BasketballSceneProps {
   gameState: GameState;
+  mode: GameMode;
+  courtId: CourtId;
+  difficulty: DifficultyLevel;
+  targetPoints: MatchTargetPoints;
+  arcadeWithDefender: boolean;
   isOnFire: boolean;
   isLegendary: boolean;
   cameraView: CameraViewMode;
-  kitId: JerseyKitId;
+  customization: PlayerCustomization;
+  lockerPreviewActive: boolean;
   graphicsQuality: GraphicsQuality;
   resetSignal: number;
+  replayCommandSignal?: { action: 'play' | 'close'; seq: number };
   sceneHandleRef?: MutableRefObject<SceneControllerHandle | null>;
   onFirstThrow: () => void;
+  onShotInFlightChange?: (inFlight: boolean) => void;
   onHudSync: (patch: SceneHudPatch) => void;
+  onMatchStateSync?: (patch: SceneMatchPatch) => void;
+  onCourtCallout?: (event: SceneCalloutEvent) => void;
   onFrameTelemetry?: (telemetry: SceneFrameTelemetry) => void;
   onCameraCycleRequest?: () => void;
   onTimingFeedback?: (grade: ShotTimingGrade | 'dunk', screenPos: { x: number; y: number }) => void;
   onShotResolved: (outcome: SceneShotOutcome) => void;
+  onHighlightCaptured?: (kind: ReplayHighlightKind) => void;
+  onReplayEnded?: () => void;
+  onAutoQualityReduced?: () => void;
 }
 
 // Reusable module-scope math helpers (zero GC inside render loop)
@@ -209,51 +310,90 @@ function detectSoftwareWebGL(): boolean {
 
 export function BasketballScene({
   gameState,
+  mode,
+  courtId,
+  difficulty,
+  targetPoints,
+  arcadeWithDefender,
   isOnFire,
   isLegendary,
   cameraView,
-  kitId,
+  customization,
+  lockerPreviewActive,
   graphicsQuality,
   resetSignal,
+  replayCommandSignal,
   sceneHandleRef,
   onFirstThrow,
+  onShotInFlightChange,
   onHudSync,
+  onMatchStateSync,
+  onCourtCallout,
   onFrameTelemetry,
   onCameraCycleRequest,
   onTimingFeedback,
   onShotResolved,
+  onHighlightCaptured,
+  onReplayEnded,
+  onAutoQualityReduced,
 }: BasketballSceneProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
   // Refs synced from React props without tearing down the WebGL canvas
   const gameStateRef = useRef<GameState>(gameState);
+  const modeRef = useRef<GameMode>(mode);
+  const courtIdRef = useRef<CourtId>(courtId);
+  const difficultyRef = useRef<DifficultyLevel>(difficulty);
+  const targetPointsRef = useRef<MatchTargetPoints>(targetPoints);
+  const arcadeWithDefenderRef = useRef<boolean>(arcadeWithDefender);
   const isOnFireRef = useRef<boolean>(isOnFire);
   const isLegendaryRef = useRef<boolean>(isLegendary);
   const cameraViewRef = useRef<CameraViewMode>(cameraView);
-  const kitIdRef = useRef<JerseyKitId>(kitId);
+  const customizationRef = useRef<PlayerCustomization>(customization);
+  const lockerPreviewActiveRef = useRef<boolean>(lockerPreviewActive);
   const graphicsQualityRef = useRef<GraphicsQuality>(graphicsQuality);
   const onFirstThrowRef = useRef(onFirstThrow);
+  const onShotInFlightChangeRef = useRef(onShotInFlightChange);
   const onHudSyncRef = useRef(onHudSync);
+  const onMatchStateSyncRef = useRef(onMatchStateSync);
+  const onCourtCalloutRef = useRef(onCourtCallout);
   const onFrameTelemetryRef = useRef(onFrameTelemetry);
   const onCameraCycleRequestRef = useRef(onCameraCycleRequest);
   const onTimingFeedbackRef = useRef(onTimingFeedback);
   const onShotResolvedRef = useRef(onShotResolved);
+  const onHighlightCapturedRef = useRef(onHighlightCaptured);
+  const onReplayEndedRef = useRef(onReplayEnded);
+  const onAutoQualityReducedRef = useRef(onAutoQualityReduced);
 
   gameStateRef.current = gameState;
+  modeRef.current = mode;
+  courtIdRef.current = courtId;
+  difficultyRef.current = difficulty;
+  targetPointsRef.current = targetPoints;
+  arcadeWithDefenderRef.current = arcadeWithDefender;
   isOnFireRef.current = isOnFire;
   isLegendaryRef.current = isLegendary;
   cameraViewRef.current = cameraView;
-  kitIdRef.current = kitId;
+  customizationRef.current = customization;
+  lockerPreviewActiveRef.current = lockerPreviewActive;
   graphicsQualityRef.current = graphicsQuality;
   onFirstThrowRef.current = onFirstThrow;
+  onShotInFlightChangeRef.current = onShotInFlightChange;
   onHudSyncRef.current = onHudSync;
+  onMatchStateSyncRef.current = onMatchStateSync;
+  onCourtCalloutRef.current = onCourtCallout;
   onFrameTelemetryRef.current = onFrameTelemetry;
   onCameraCycleRequestRef.current = onCameraCycleRequest;
   onTimingFeedbackRef.current = onTimingFeedback;
   onShotResolvedRef.current = onShotResolved;
+  onHighlightCapturedRef.current = onHighlightCaptured;
+  onReplayEndedRef.current = onReplayEnded;
+  onAutoQualityReducedRef.current = onAutoQualityReduced;
 
   const resetFlagRef = useRef<number>(resetSignal);
   const needsResetRef = useRef<boolean>(false);
+  const replayCmdSeqRef = useRef<number>(replayCommandSignal?.seq ?? 0);
+  const pendingReplayCmdRef = useRef<'play' | 'close' | null>(null);
 
   useEffect(() => {
     if (resetSignal !== resetFlagRef.current) {
@@ -261,6 +401,13 @@ export function BasketballScene({
       needsResetRef.current = true;
     }
   }, [resetSignal]);
+
+  useEffect(() => {
+    if (replayCommandSignal && replayCommandSignal.seq !== replayCmdSeqRef.current) {
+      replayCmdSeqRef.current = replayCommandSignal.seq;
+      pendingReplayCmdRef.current = replayCommandSignal.action;
+    }
+  }, [replayCommandSignal]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -281,7 +428,18 @@ export function BasketballScene({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    const isMobileViewport = Math.min(window.innerWidth || 844, window.innerHeight || 390) < 768;
+    const getEffectivePixelRatio = (q: GraphicsQuality, tier: number) => {
+      if (isSoftwareGl) return 1;
+      const dpr = window.devicePixelRatio || 1;
+      if (q === 'high') return Math.min(dpr, 2);
+      if (q === 'balanced') return Math.min(dpr, 1.35);
+      if (tier >= 2) return 1;
+      if (tier === 1) return Math.min(dpr, 1.15);
+      return Math.min(dpr, isMobileViewport ? 1.5 : 1.85);
+    };
+
+    renderer.setPixelRatio(getEffectivePixelRatio(graphicsQualityRef.current, 0));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -323,8 +481,11 @@ export function BasketballScene({
     sunLight.target.position.set(0, 0, -2.5);
     scene.add(sunLight.target);
     sunLight.castShadow = !isSoftwareGl;
-    const initialHigh = graphicsQualityRef.current === 'high' && !isSoftwareGl;
-    sunLight.shadow.mapSize.set(initialHigh ? 2048 : 1024, initialHigh ? 2048 : 1024);
+    const initialHigh = graphicsQualityRef.current !== 'balanced' && !isSoftwareGl;
+    sunLight.shadow.mapSize.set(
+      initialHigh && !isMobileViewport ? 2048 : 1024,
+      initialHigh && !isMobileViewport ? 2048 : 1024,
+    );
     sunLight.shadow.camera.near = 1;
     sunLight.shadow.camera.far = 36;
     sunLight.shadow.camera.left = -9.5;
@@ -356,13 +517,17 @@ export function BasketballScene({
 
     // 5. Local PBR Textures (public/textures/*.png) + Kit Canvas Textures
     const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
+    let sunsetEnvLoaded = false;
     const pbr = loadLocalPbrTextures(maxAniso, (loadedSunsetEnv) => {
       if (disposed) return;
-      const sunsetTarget = pmremGenerator.fromEquirectangular(loadedSunsetEnv);
-      const prev = activeEnvTarget;
-      activeEnvTarget = sunsetTarget;
-      scene.environment = sunsetTarget.texture;
-      prev.dispose();
+      sunsetEnvLoaded = true;
+      if (courtIdRef.current === 'rooftop_sunset') {
+        const sunsetTarget = pmremGenerator.fromEquirectangular(loadedSunsetEnv);
+        const prev = activeEnvTarget;
+        activeEnvTarget = sunsetTarget;
+        scene.environment = sunsetTarget.texture;
+        prev.dispose();
+      }
     });
     const cityWinTex = createCityWindowsTexture();
     const glowTex = pbr.softGlow;
@@ -370,39 +535,32 @@ export function BasketballScene({
     track(pbr);
     track(cityWinTex);
 
-    // 5b. 3D Streetball Player Kits, Skeletal Rig & Animator
-    const kitAppearances: Record<JerseyKitId, KitAppearance> = {
-      sunset: {
-        textures: createPlayerKitTextures(JERSEY_KITS.sunset, maxAniso),
-        jerseyBaseColor: JERSEY_KITS.sunset.jerseyBgShade,
-        shortsBaseColor: JERSEY_KITS.sunset.shortsBg,
-        headbandColor: JERSEY_KITS.sunset.headband,
-        trimColor: JERSEY_KITS.sunset.trimPrimary,
-      },
-      concrete: {
-        textures: createPlayerKitTextures(JERSEY_KITS.concrete, maxAniso),
-        jerseyBaseColor: JERSEY_KITS.concrete.jerseyBgShade,
-        shortsBaseColor: JERSEY_KITS.concrete.shortsBg,
-        headbandColor: JERSEY_KITS.concrete.headband,
-        trimColor: JERSEY_KITS.concrete.trimPrimary,
-      },
-      night: {
-        textures: createPlayerKitTextures(JERSEY_KITS.night, maxAniso),
-        jerseyBaseColor: JERSEY_KITS.night.jerseyBgShade,
-        shortsBaseColor: JERSEY_KITS.night.shortsBg,
-        headbandColor: JERSEY_KITS.night.headband,
-        trimColor: JERSEY_KITS.night.trimPrimary,
-      },
+    // 5b. 3D Streetball Player Dynamic Customization Kit, Skeletal Rig & Animator
+    const buildCustomKitAppearance = (cust: PlayerCustomization): {
+      appearance: KitAppearance;
+      textures: PlayerKitTextures;
+    } => {
+      const cfg = JERSEY_KITS[cust.kitId] ?? JERSEY_KITS.sunset;
+      const textures = createPlayerKitTextures(cfg, maxAniso, {
+        numberText: String(cust.jerseyNumber),
+        sneakerStyle: cust.sneakerStyle,
+      });
+      return {
+        textures,
+        appearance: {
+          textures,
+          jerseyBaseColor: cfg.jerseyBgShade,
+          shortsBaseColor: cfg.shortsBg,
+          headbandColor: cfg.headband,
+          trimColor: cfg.trimPrimary,
+        },
+      };
     };
-    for (const k of Object.values(kitAppearances)) {
-      track(k.textures.jersey);
-      track(k.textures.shorts);
-      track(k.textures.shoe);
-    }
 
-    let appliedKitId: JerseyKitId = kitIdRef.current;
+    let appliedCustomization: PlayerCustomization = { ...customizationRef.current };
+    let activePlayerKit = buildCustomKitAppearance(appliedCustomization);
     const playerRig = createPlayerRig(
-      kitAppearances,
+      { [appliedCustomization.kitId]: activePlayerKit.appearance },
       {
         fabricNormal: pbr.fabricNormal,
         fabricRoughness: pbr.fabricRoughness,
@@ -412,10 +570,176 @@ export function BasketballScene({
         shoeRoughness: pbr.shoeRoughness,
       },
       glowTex,
-      appliedKitId,
+      appliedCustomization.kitId,
+      {
+        hairStyle: appliedCustomization.hairStyle,
+        headbandEnabled: appliedCustomization.headbandEnabled,
+      },
     );
     disposables.push(playerRig);
+    disposables.push({
+      dispose: () => {
+        activePlayerKit.textures.jersey.dispose();
+        activePlayerKit.textures.shorts.dispose();
+        activePlayerKit.textures.shoe.dispose();
+      },
+    });
     scene.add(playerRig.root);
+
+    // Contrasting 3D Opponent Rig (#15 burgundy/sky-blue, braided hair, right sleeve, leg pad)
+    const rivalTextures = createPlayerKitTextures(RIVAL_KIT_CONFIG, maxAniso);
+    track(rivalTextures.jersey);
+    track(rivalTextures.shorts);
+    track(rivalTextures.shoe);
+    const rivalKitAppearance: KitAppearance = {
+      textures: rivalTextures,
+      jerseyBaseColor: RIVAL_KIT_CONFIG.jerseyBgShade,
+      shortsBaseColor: RIVAL_KIT_CONFIG.shortsBg,
+      headbandColor: RIVAL_KIT_CONFIG.headband,
+      trimColor: RIVAL_KIT_CONFIG.trimPrimary,
+    };
+    const opponentRig = createPlayerRig(
+      { sunset: rivalKitAppearance, concrete: rivalKitAppearance, night: rivalKitAppearance },
+      {
+        fabricNormal: pbr.fabricNormal,
+        fabricRoughness: pbr.fabricRoughness,
+        skinNormal: pbr.skinNormal,
+        skinRoughness: pbr.skinRoughness,
+        shoeNormal: pbr.shoeNormal,
+        shoeRoughness: pbr.shoeRoughness,
+      },
+      glowTex,
+      'sunset',
+      {
+        skinColor: 0x6c422c,
+        hairColor: 0x111015,
+        hairStyle: 'fade_braids',
+        sleeveSide: 'right',
+        hasHeadbandTails: false,
+        legCompressionSide: 'left',
+      },
+    );
+    disposables.push(opponentRig);
+    opponentRig.root.visible = false;
+    scene.add(opponentRig.root);
+
+    let playerGltfRig: GltfCharacterRig | null = null;
+    let opponentGltfRig: GltfCharacterRig | null = null;
+    void loadHumanoidGltfTemplate()
+      .then((template) => {
+        if (disposed) return;
+        const initCust = customizationRef.current;
+        const initKitColors = resolveKitColorsFromAppearance(
+          activePlayerKit.appearance,
+          initCust.kitId,
+          initCust.jerseyNumber,
+          initCust.sneakerStyle,
+        );
+        playerGltfRig = createGltfCharacterRig(
+          template,
+          { fabricNormal: pbr.fabricNormal, fabricRoughness: pbr.fabricRoughness },
+          glowTex,
+          initKitColors,
+          {
+            hairStyle: initCust.hairStyle,
+            headbandEnabled: initCust.headbandEnabled,
+          },
+        );
+        disposables.push(playerGltfRig);
+        scene.add(playerGltfRig.root);
+        playerRig.root.visible = false;
+        const pSnap = playerAnimator.getSnapshot();
+        playerGltfRig.update(
+          0.016,
+          pSnap.state,
+          playerAnimator.getPose(),
+          0,
+          pSnap.playerPos,
+          pSnap.facingYaw,
+          animBallWorldPos,
+        );
+
+        const rivalColors = resolveKitColorsFromConfig(RIVAL_KIT_CONFIG, 15, 'match_kit');
+        opponentGltfRig = createGltfCharacterRig(
+          template,
+          { fabricNormal: pbr.fabricNormal, fabricRoughness: pbr.fabricRoughness },
+          glowTex,
+          rivalColors,
+          {
+            skinColor: 0x6c422c,
+            hairColor: 0x111015,
+            hairStyle: 'fade_braids',
+            sleeveSide: 'right',
+            hasHeadbandTails: false,
+            legCompressionSide: 'left',
+          },
+        );
+        disposables.push(opponentGltfRig);
+        const oppWasVisible = opponentRig.root.visible;
+        opponentGltfRig.root.visible = oppWasVisible;
+        opponentRig.root.visible = false;
+        scene.add(opponentGltfRig.root);
+        const oSnap = opponentAnimator.getSnapshot();
+        opponentGltfRig.update(
+          0.016,
+          oSnap.state,
+          opponentAnimator.getPose(),
+          0,
+          oSnap.playerPos,
+          oSnap.facingYaw,
+          oppBallWorldPos,
+        );
+      })
+      .catch((err) => {
+        console.warn('Humanoid GLB load failed, using procedural rig fallback:', err);
+      });
+
+    const syncPlayerRigPose = (
+      dt: number,
+      animState: ReturnType<PlayerAnimator['getSnapshot']>['state'],
+      pose: ReturnType<PlayerAnimator['getPose']>,
+      locoSpeed: number,
+      pos: Vec3,
+      yaw: number,
+      outBallPos: THREE.Vector3,
+    ) => {
+      if (playerGltfRig) {
+        playerRig.root.visible = false;
+        playerGltfRig.root.visible = true;
+        playerGltfRig.update(dt, animState, pose, locoSpeed, pos, yaw, outBallPos);
+      } else {
+        applyPlayerPoseToRig(playerRig, pose, pos, yaw, outBallPos);
+      }
+    };
+
+    const setOpponentRigVisible = (visible: boolean) => {
+      if (opponentGltfRig) {
+        opponentRig.root.visible = false;
+        opponentGltfRig.root.visible = visible;
+      } else {
+        opponentRig.root.visible = visible;
+      }
+    };
+
+    const isOpponentRigVisible = () =>
+      opponentGltfRig ? opponentGltfRig.root.visible : opponentRig.root.visible;
+
+    const syncOpponentRigPose = (
+      dt: number,
+      animState: ReturnType<PlayerAnimator['getSnapshot']>['state'],
+      pose: ReturnType<PlayerAnimator['getPose']>,
+      locoSpeed: number,
+      pos: Vec3,
+      yaw: number,
+      outBallPos: THREE.Vector3,
+    ) => {
+      if (opponentGltfRig) {
+        opponentRig.root.visible = false;
+        opponentGltfRig.update(dt, animState, pose, locoSpeed, pos, yaw, outBallPos);
+      } else {
+        applyPlayerPoseToRig(opponentRig, pose, pos, yaw, outBallPos);
+      }
+    };
 
     const rimTargetVec: Vec3 = {
       x: COURT_CONSTANTS.RIM_X,
@@ -430,6 +754,16 @@ export function BasketballScene({
       0.84,
       START_PLAYER_POS.z - 0.24,
     );
+
+    const opponentAnimator = new PlayerAnimator(CHECK_BALL_DEFENSE_POS, rimTargetVec);
+    const defenderBrain = createDefenderBrain(difficultyRef.current, CHECK_BALL_DEFENSE_POS);
+    const oppBallWorldPos = new THREE.Vector3(
+      CHECK_BALL_DEFENSE_POS.x + 0.27,
+      0.84,
+      CHECK_BALL_DEFENSE_POS.z - 0.24,
+    );
+    const playerPalmWorldPos = new THREE.Vector3();
+    const oppPalmWorldPos = new THREE.Vector3();
 
     // 5c. 3D Under-Foot Court Ring Indicator (2PT / 3PT / On-Fire + Stamina Arc + Move Chevron)
     const courtRingGroup = new THREE.Group();
@@ -510,6 +844,50 @@ export function BasketballScene({
     chevronMesh.position.y = 0.004;
     chevronMesh.visible = false;
     courtRingGroup.add(chevronMesh);
+
+    // Opponent under-foot ring (crisp sky-blue marker so rival #15 stands out instantly)
+    const oppRingGeo = track(new THREE.RingGeometry(0.45, 0.52, 36));
+    const oppRingMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.84,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    const oppRingMesh = new THREE.Mesh(oppRingGeo, oppRingMat);
+    oppRingMesh.rotation.x = -Math.PI / 2;
+    oppRingMesh.position.set(CHECK_BALL_DEFENSE_POS.x, 0.021, CHECK_BALL_DEFENSE_POS.z);
+    oppRingMesh.visible = false;
+    scene.add(oppRingMesh);
+
+    // Glowing green CLEAR arc highlight along the 3PT line when player must clear the ball
+    const clearArcGeo = track(
+      new THREE.RingGeometry(
+        COURT_MOVE_BOUNDS.THREE_POINT_RADIUS - 0.08,
+        COURT_MOVE_BOUNDS.THREE_POINT_RADIUS + 0.14,
+        56,
+        1,
+        Math.PI * 0.14,
+        Math.PI * 0.72,
+      ),
+    );
+    const clearArcMat = track(
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.25, 1.45, 0.78),
+        transparent: true,
+        opacity: 0.78,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    const clearArcMesh = new THREE.Mesh(clearArcGeo, clearArcMat);
+    clearArcMesh.rotation.x = -Math.PI / 2;
+    clearArcMesh.position.set(COURT_CONSTANTS.RIM_X, 0.024, COURT_CONSTANTS.RIM_Z);
+    clearArcMesh.visible = false;
+    scene.add(clearArcMesh);
 
     // 6. Sky Dome + Sunset Sun Orb + Drifting Clouds
     const skyGeo = track(new THREE.SphereGeometry(110, 32, 20));
@@ -632,7 +1010,7 @@ export function BasketballScene({
     const courtGeo = track(new THREE.PlaneGeometry(16, 16));
     courtGeo.setAttribute('uv2', courtGeo.attributes.uv);
     const courtMat = track(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
         map: pbr.courtAlbedo,
         normalMap: pbr.courtNormal,
@@ -643,6 +1021,8 @@ export function BasketballScene({
         aoMapIntensity: 0.72,
         metalness: 0.04,
         envMapIntensity: 0.88,
+        clearcoat: 0,
+        clearcoatRoughness: 0.5,
       }),
     );
     const courtMesh = new THREE.Mesh(courtGeo, courtMat);
@@ -686,6 +1066,7 @@ export function BasketballScene({
     scene.add(curbNear);
 
     // 8. Chain-Link Fence (PBR Albedo + Alpha + Wire Normal)
+    const fenceGroup = new THREE.Group();
     const steelMat = track(
       new THREE.MeshStandardMaterial({
         color: 0x6f7b8e,
@@ -712,7 +1093,7 @@ export function BasketballScene({
     });
     postInst.computeBoundingSphere();
     postInst.castShadow = true;
-    scene.add(postInst);
+    fenceGroup.add(postInst);
 
     const railSideGeo = track(new THREE.CylinderGeometry(0.026, 0.026, 16.12, 8));
     const railBackGeo = track(new THREE.CylinderGeometry(0.026, 0.026, 16.12, 8));
@@ -720,17 +1101,17 @@ export function BasketballScene({
     const railL = new THREE.Mesh(railSideGeo, steelMat);
     railL.rotation.x = Math.PI / 2;
     railL.position.set(-8.06, fenceHeight - 0.04, 0);
-    scene.add(railL);
+    fenceGroup.add(railL);
 
     const railR = new THREE.Mesh(railSideGeo, steelMat);
     railR.rotation.x = Math.PI / 2;
     railR.position.set(8.06, fenceHeight - 0.04, 0);
-    scene.add(railR);
+    fenceGroup.add(railR);
 
     const railB = new THREE.Mesh(railBackGeo, steelMat);
     railB.rotation.z = Math.PI / 2;
     railB.position.set(0, fenceHeight - 0.04, -8.06);
-    scene.add(railB);
+    fenceGroup.add(railB);
 
     const fencePanelMat = track(
       new THREE.MeshStandardMaterial({
@@ -751,16 +1132,17 @@ export function BasketballScene({
     const fenceL = new THREE.Mesh(fenceSidePanelGeo, fencePanelMat);
     fenceL.rotation.y = Math.PI / 2;
     fenceL.position.set(-8.06, fenceHeight * 0.5, 0);
-    scene.add(fenceL);
+    fenceGroup.add(fenceL);
 
     const fenceR = new THREE.Mesh(fenceSidePanelGeo, fencePanelMat);
     fenceR.rotation.y = -Math.PI / 2;
     fenceR.position.set(8.06, fenceHeight * 0.5, 0);
-    scene.add(fenceR);
+    fenceGroup.add(fenceR);
 
     const fenceB = new THREE.Mesh(fenceBackPanelGeo, fencePanelMat);
     fenceB.position.set(0, fenceHeight * 0.5, -8.06);
-    scene.add(fenceB);
+    fenceGroup.add(fenceB);
+    scene.add(fenceGroup);
 
     // 9. Streetball Props (PBR Wood Bench + Contact AO Shadows + Cones + Lamps)
     const propAoMat = track(
@@ -862,6 +1244,7 @@ export function BasketballScene({
       scene.add(cone);
     }
 
+    const stringLightsGroup = new THREE.Group();
     const poleMat = track(
       new THREE.MeshStandardMaterial({
         color: 0x2b3242,
@@ -901,7 +1284,7 @@ export function BasketballScene({
       lens.rotation.x = Math.PI / 2 + 0.22;
       poleGroup.add(post, arm, hood, lens);
       poleGroup.position.set(side * 7.25, 0, -7.25);
-      scene.add(poleGroup);
+      stringLightsGroup.add(poleGroup);
     }
 
     const cableCurve = new THREE.CatmullRomCurve3([
@@ -913,7 +1296,7 @@ export function BasketballScene({
     ]);
     const cableGeo = track(new THREE.TubeGeometry(cableCurve, 28, 0.012, 6, false));
     const cableMat = track(new THREE.MeshBasicMaterial({ color: 0x1d212b }));
-    scene.add(new THREE.Mesh(cableGeo, cableMat));
+    stringLightsGroup.add(new THREE.Mesh(cableGeo, cableMat));
 
     const bulbCount = 15;
     const bulbGeo = track(new THREE.SphereGeometry(0.055, 8, 8));
@@ -924,9 +1307,10 @@ export function BasketballScene({
       bulbInst.setMatrixAt(i, _mat4A);
     }
     bulbInst.computeBoundingSphere();
-    scene.add(bulbInst);
+    stringLightsGroup.add(bulbInst);
+    scene.add(stringLightsGroup);
 
-    // 10. Evening City Skyline Beyond the Fence
+    // 10. Evening City Skyline Beyond the Fence (shared by Rooftop & Night Park)
     const cityGroup = new THREE.Group();
     const buildingBodyMat = track(
       new THREE.MeshStandardMaterial({
@@ -1047,6 +1431,227 @@ export function BasketballScene({
       treeCanopies.push({ mesh: crown, phase: tx * 0.7 + tz * 0.4, baseScale: ts });
     }
     scene.add(cityGroup);
+
+    // 10b. Night Park Floodlight Masts, SpotLights & Volumetric Cones
+    const nightParkGroup = new THREE.Group();
+    const floodPoleGeo = track(new THREE.CylinderGeometry(0.08, 0.12, 7.6, 10));
+    const floodHeadGeo = track(new THREE.BoxGeometry(0.68, 0.28, 0.36));
+    const floodLensGeo = track(new THREE.PlaneGeometry(0.58, 0.22));
+    const floodConeGeo = track(new THREE.ConeGeometry(3.4, 8.2, 18, 1, true));
+    const floodLensMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0xe0f2fe,
+        emissive: 0xbae6fd,
+        emissiveIntensity: 3.2,
+        roughness: 0.15,
+      }),
+    );
+    const floodConeMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.075,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    const nightSpotLights: THREE.SpotLight[] = [];
+    for (const [fx, fz, tx, tz] of [
+      [-8.6, -8.5, -1.6, -3.2],
+      [8.6, -8.5, 1.6, -3.2],
+      [-8.6, 7.2, -1.6, 0.8],
+      [8.6, 7.2, 1.6, 0.8],
+    ]) {
+      const mast = new THREE.Group();
+      mast.position.set(fx, 0, fz);
+      const pole = new THREE.Mesh(floodPoleGeo, poleMat);
+      pole.position.y = 3.8;
+      mast.add(pole);
+
+      const headGroup = new THREE.Group();
+      headGroup.position.set(0, 7.55, 0);
+      headGroup.lookAt(tx, 0, tz);
+      const headBox = new THREE.Mesh(floodHeadGeo, poleMat);
+      const headLens = new THREE.Mesh(floodLensGeo, floodLensMat);
+      headLens.position.z = 0.19;
+      headGroup.add(headBox, headLens);
+
+      const cone = new THREE.Mesh(floodConeGeo, floodConeMat);
+      cone.rotation.x = -Math.PI / 2;
+      cone.position.z = 4.25;
+      headGroup.add(cone);
+      mast.add(headGroup);
+      nightParkGroup.add(mast);
+
+      const spot = new THREE.SpotLight(0xcfe9ff, 0, 26, Math.PI * 0.29, 0.55, 1.25);
+      spot.position.set(fx, 7.4, fz);
+      spot.target.position.set(tx, 0, tz);
+      nightParkGroup.add(spot, spot.target);
+      nightSpotLights.push(spot);
+    }
+    nightParkGroup.visible = false;
+    scene.add(nightParkGroup);
+
+    // 10c. Beach Court Scenery (Ocean, Shore, Palm Trees & Surfboards)
+    const beachGroup = new THREE.Group();
+    const oceanGeo = track(new THREE.PlaneGeometry(130, 56, 24, 12));
+    const oceanMat = track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x0ea5e9,
+        emissive: 0x0369a1,
+        emissiveIntensity: 0.22,
+        roughness: 0.18,
+        metalness: 0.08,
+        clearcoat: 0.9,
+        clearcoatRoughness: 0.14,
+      }),
+    );
+    const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
+    oceanMesh.rotation.x = -Math.PI / 2;
+    oceanMesh.position.set(0, -0.22, -37.5);
+    beachGroup.add(oceanMesh);
+
+    const foamMat = track(
+      new THREE.MeshBasicMaterial({ color: 0xe0f7fa, transparent: true, opacity: 0.55 }),
+    );
+    const foamStrip = new THREE.Mesh(track(new THREE.PlaneGeometry(130, 1.1)), foamMat);
+    foamStrip.rotation.x = -Math.PI / 2;
+    foamStrip.position.set(0, -0.19, -9.8);
+    beachGroup.add(foamStrip);
+
+    const palmTrunkMat = track(
+      new THREE.MeshStandardMaterial({ color: 0x7c5c3e, roughness: 0.9, metalness: 0 }),
+    );
+    const palmLeafMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0x16a34a,
+        roughness: 0.72,
+        metalness: 0.02,
+        side: THREE.DoubleSide,
+      }),
+    );
+    const palmSegGeo = track(new THREE.CylinderGeometry(0.14, 0.19, 1.2, 8));
+    const palmLeafGeo = track(new THREE.ConeGeometry(0.42, 2.35, 5));
+    palmLeafGeo.scale(1, 1, 0.18);
+    palmLeafGeo.translate(0, 1.15, 0);
+    const palmCrowns: Array<{ mesh: THREE.Object3D; phase: number }> = [];
+    for (const [px, pz, leanDir, hScale] of [
+      [-11.2, -9.8, 1, 1.08],
+      [-12.6, -3.5, 0.8, 0.94],
+      [11.0, -10.2, -1, 1.12],
+      [12.4, -4.0, -0.8, 0.96],
+      [-10.8, 4.6, 0.7, 0.9],
+      [11.4, 4.2, -0.7, 0.92],
+    ]) {
+      const palm = new THREE.Group();
+      palm.position.set(px, -0.15, pz);
+      let curY = 0;
+      let curX = 0;
+      for (let s = 0; s < 5; s++) {
+        const seg = new THREE.Mesh(palmSegGeo, palmTrunkMat);
+        seg.position.set(curX, curY + 0.55 * hScale, 0);
+        seg.scale.setScalar(hScale * (1 - s * 0.07));
+        seg.rotation.z = -leanDir * (0.06 + s * 0.045);
+        palm.add(seg);
+        curX += leanDir * (0.08 + s * 0.055) * hScale;
+        curY += 1.06 * hScale;
+      }
+      const crown = new THREE.Group();
+      crown.position.set(curX, curY, 0);
+      for (let f = 0; f < 7; f++) {
+        const leaf = new THREE.Mesh(palmLeafGeo, palmLeafMat);
+        leaf.rotation.y = (f / 7) * Math.PI * 2;
+        leaf.rotation.x = 1.05 + (f % 2) * 0.24;
+        crown.add(leaf);
+      }
+      palm.add(crown);
+      beachGroup.add(palm);
+      palmCrowns.push({ mesh: crown, phase: px * 0.4 + pz * 0.3 });
+    }
+
+    const surfGeo = track(new THREE.CapsuleGeometry(0.24, 1.35, 6, 12));
+    surfGeo.scale(1.1, 1, 0.22);
+    for (const [sx, sz, col, ry] of [
+      [8.55, -7.2, 0xf43f5e, -0.35],
+      [8.85, -6.5, 0xfacc15, -0.55],
+    ] as Array<[number, number, number, number]>) {
+      const surfMat = track(
+        new THREE.MeshStandardMaterial({ color: col, roughness: 0.28, metalness: 0.08 }),
+      );
+      const board = new THREE.Mesh(surfGeo, surfMat);
+      board.position.set(sx, 0.82, sz);
+      board.rotation.set(-0.22, ry, 0.14);
+      beachGroup.add(board);
+    }
+    beachGroup.visible = false;
+    scene.add(beachGroup);
+
+    // 10d. Indoor Streetball Hall Scenery (Walls, Ceiling, Steel Trusses, Pendant Lamps)
+    const indoorGroup = new THREE.Group();
+    const hallWallMat = track(
+      new THREE.MeshStandardMaterial({ color: 0x222531, roughness: 0.88, metalness: 0.06 }),
+    );
+    const hallTrimMat = track(
+      new THREE.MeshStandardMaterial({ color: 0x374151, roughness: 0.65, metalness: 0.45 }),
+    );
+    const hallPaddingMat = track(
+      new THREE.MeshStandardMaterial({ color: 0x1d3557, roughness: 0.72, metalness: 0.05 }),
+    );
+    const backWall = new THREE.Mesh(track(new THREE.BoxGeometry(22, 9.6, 0.4)), hallWallMat);
+    backWall.position.set(0, 4.6, -10.2);
+    const leftWall = new THREE.Mesh(track(new THREE.BoxGeometry(0.4, 9.6, 24)), hallWallMat);
+    leftWall.position.set(-10.8, 4.6, 1.5);
+    const rightWall = new THREE.Mesh(track(new THREE.BoxGeometry(0.4, 9.6, 24)), hallWallMat);
+    rightWall.position.set(10.8, 4.6, 1.5);
+    const ceilingMesh = new THREE.Mesh(track(new THREE.PlaneGeometry(22, 24)), hallWallMat);
+    ceilingMesh.rotation.x = Math.PI / 2;
+    ceilingMesh.position.set(0, 9.2, 1.5);
+    const wallPadBack = new THREE.Mesh(track(new THREE.BoxGeometry(14, 2.2, 0.16)), hallPaddingMat);
+    wallPadBack.position.set(0, 1.1, -9.94);
+    indoorGroup.add(backWall, leftWall, rightWall, ceilingMesh, wallPadBack);
+
+    const trussBeamGeo = track(new THREE.BoxGeometry(21.2, 0.36, 0.28));
+    for (const tz of [-7.5, -3.0, 1.5, 6.0]) {
+      const truss = new THREE.Mesh(trussBeamGeo, hallTrimMat);
+      truss.position.set(0, 8.6, tz);
+      indoorGroup.add(truss);
+    }
+
+    const pendantShadeGeo = track(new THREE.ConeGeometry(0.62, 0.45, 16, 1, true));
+    const pendantCordGeo = track(new THREE.CylinderGeometry(0.02, 0.02, 1.4, 6));
+    const pendantBulbGeo = track(new THREE.SphereGeometry(0.18, 12, 8));
+    const pendantBulbMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0xfff3d1,
+        emissive: 0xffc864,
+        emissiveIntensity: 3.4,
+        roughness: 0.15,
+      }),
+    );
+    const indoorSpotLights: THREE.SpotLight[] = [];
+    for (const [lx, lz] of [
+      [-3.4, -4.2],
+      [3.4, -4.2],
+      [-3.4, 1.2],
+      [3.4, 1.2],
+    ]) {
+      const cord = new THREE.Mesh(pendantCordGeo, hallTrimMat);
+      cord.position.set(lx, 7.9, lz);
+      const shade = new THREE.Mesh(pendantShadeGeo, hallTrimMat);
+      shade.position.set(lx, 7.1, lz);
+      const pBulb = new THREE.Mesh(pendantBulbGeo, pendantBulbMat);
+      pBulb.position.set(lx, 6.96, lz);
+      indoorGroup.add(cord, shade, pBulb);
+
+      const spot = new THREE.SpotLight(0xffe1ad, 0, 19, Math.PI * 0.34, 0.65, 1.2);
+      spot.position.set(lx, 6.9, lz);
+      spot.target.position.set(lx * 0.75, 0, lz);
+      indoorGroup.add(spot, spot.target);
+      indoorSpotLights.push(spot);
+    }
+    indoorGroup.visible = false;
+    scene.add(indoorGroup);
 
     // 11. Hero Basketball Hoop Assembly (PBR Metal Wear + Contact AO + Tempered Glass)
     const hoopGroup = new THREE.Group();
@@ -1661,9 +2266,9 @@ export function BasketballScene({
 
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(initialW, initialH),
-      0.38, // subtle glow strength
-      0.32, // tight bloom radius
-      0.94, // high threshold so ONLY sun, lamp bulbs, fire & green flashes bloom!
+      0.38,
+      0.32,
+      0.94,
     );
     composer.addPass(bloomPass);
 
@@ -1673,7 +2278,195 @@ export function BasketballScene({
     const outputPass = new OutputPass();
     composer.addPass(outputPass);
 
+    // 15c. Court Theme Switcher, Ball Skin Cache & Auto-Quality Tier
+    const courtSurfaceCache = new Map<CourtId, THREE.CanvasTexture>();
+    const courtSkyCache = new Map<CourtId, THREE.CanvasTexture>();
+    const courtPmremCache = new Map<CourtId, THREE.WebGLRenderTarget>();
+    const ballSkinCache = new Map<BallSkinId, THREE.CanvasTexture>();
+
+    disposables.push({
+      dispose: () => {
+        for (const tex of courtSurfaceCache.values()) tex.dispose();
+        for (const tex of courtSkyCache.values()) tex.dispose();
+        for (const rt of courtPmremCache.values()) rt.dispose();
+        for (const tex of ballSkinCache.values()) tex.dispose();
+        courtSurfaceCache.clear();
+        courtSkyCache.clear();
+        courtPmremCache.clear();
+        ballSkinCache.clear();
+      },
+    });
+
+    let appliedCourtId: CourtId = courtIdRef.current;
+    const applyCourtTheme = (nextId: CourtId) => {
+      const cfg = COURT_CONFIGS[nextId] ?? COURT_CONFIGS.rooftop_sunset;
+      appliedCourtId = cfg.id;
+
+      // Fog & Exposure
+      scene.fog = new THREE.FogExp2(cfg.sky.fogColor, cfg.sky.fogDensity);
+      renderer.toneMappingExposure = cfg.lighting.exposure;
+
+      // Lighting rig
+      hemiLight.color.setHex(cfg.lighting.hemiSky);
+      hemiLight.groundColor.setHex(cfg.lighting.hemiGround);
+      hemiLight.intensity = cfg.lighting.hemiIntensity;
+      sunLight.color.setHex(cfg.lighting.keyColor);
+      sunLight.intensity = cfg.lighting.keyIntensity;
+      sunLight.position.set(cfg.lighting.keyPos[0], cfg.lighting.keyPos[1], cfg.lighting.keyPos[2]);
+      rimBackLight.color.setHex(cfg.lighting.rimColor);
+      rimBackLight.intensity = cfg.lighting.rimIntensity;
+      frontFill.color.setHex(cfg.lighting.fillColor);
+      frontFill.intensity = cfg.lighting.fillIntensity;
+      lampLightL.color.setHex(cfg.lighting.lampColor);
+      lampLightL.intensity = cfg.lighting.lampIntensity;
+      lampLightL.distance = cfg.lighting.lampDistance;
+      lampLightR.color.setHex(cfg.lighting.lampColor);
+      lampLightR.intensity = cfg.lighting.lampIntensity;
+      lampLightR.distance = cfg.lighting.lampDistance;
+
+      bloomPass.strength = cfg.lighting.bloomStrength;
+      bloomPass.threshold = cfg.lighting.bloomThreshold;
+
+      // Sky dome, sun/moon, clouds & birds
+      skyDome.visible = cfg.scenery !== 'indoor';
+      if (cfg.id === 'rooftop_sunset') {
+        skyMat.map = pbr.sunsetEnv;
+        if (sunsetEnvLoaded) {
+          let rt = courtPmremCache.get('rooftop_sunset');
+          if (!rt) {
+            rt = pmremGenerator.fromEquirectangular(pbr.sunsetEnv);
+            courtPmremCache.set('rooftop_sunset', rt);
+          }
+          scene.environment = rt.texture;
+        }
+      } else {
+        let skyTex = courtSkyCache.get(cfg.id);
+        if (!skyTex) {
+          skyTex = createCourtSkyEquirectTexture(cfg);
+          courtSkyCache.set(cfg.id, skyTex);
+        }
+        skyMat.map = skyTex;
+        let rt = courtPmremCache.get(cfg.id);
+        if (!rt) {
+          rt = pmremGenerator.fromEquirectangular(skyTex);
+          courtPmremCache.set(cfg.id, rt);
+        }
+        scene.environment = rt.texture;
+      }
+      skyMat.needsUpdate = true;
+
+      const orbVisible = cfg.sky.showSun || cfg.sky.showMoon;
+      sunHalo.visible = orbVisible;
+      sunCore.visible = orbVisible;
+      if (orbVisible) {
+        sunHalo.position.set(cfg.sky.sunPos[0], cfg.sky.sunPos[1], cfg.sky.sunPos[2]);
+        sunCore.position.set(cfg.sky.sunPos[0], cfg.sky.sunPos[1], cfg.sky.sunPos[2] + 1);
+        sunHaloMat.color.set(cfg.sky.sunGlowColor);
+        sunHaloMat.opacity = cfg.sky.showMoon ? 0.48 : 0.78;
+        sunHalo.scale.setScalar(cfg.sky.showMoon ? 16 : 24);
+        sunCoreMat.color.set(cfg.sky.sunColor);
+        if (!cfg.sky.showMoon) {
+          sunCoreMat.color.multiplyScalar(1.8);
+        }
+        sunCore.scale.setScalar(cfg.sky.showMoon ? 4.4 : 7.8);
+      }
+
+      cloudMat.color.set(cfg.sky.cloudColor);
+      cloudMat.opacity = cfg.sky.cloudOpacity;
+      for (let i = 0; i < clouds.length; i++) {
+        clouds[i].sprite.visible = cfg.sky.cloudOpacity > 0;
+      }
+      const showBirds = cfg.scenery === 'rooftop' || cfg.scenery === 'beach';
+      for (let i = 0; i < birds.length; i++) {
+        birds[i].group.visible = showBirds;
+      }
+
+      // Court surface & physical reflections
+      if (cfg.id === 'rooftop_sunset') {
+        courtMat.map = pbr.courtAlbedo;
+        courtMat.roughnessMap = pbr.courtRoughness;
+        courtMat.normalScale.set(0.85, 0.85);
+      } else {
+        let surfTex = courtSurfaceCache.get(cfg.id);
+        if (!surfTex) {
+          surfTex = createCourtSurfaceTexture(cfg, maxAniso);
+          courtSurfaceCache.set(cfg.id, surfTex);
+        }
+        courtMat.map = surfTex;
+        courtMat.roughnessMap = null;
+        const nScale = cfg.surface.isWoodParquet ? 0.24 : cfg.surface.isWetAsphalt ? 0.42 : 0.72;
+        courtMat.normalScale.set(nScale, nScale);
+      }
+      courtMat.roughness = cfg.surface.roughness;
+      courtMat.metalness = cfg.surface.metalness;
+      courtMat.envMapIntensity = cfg.surface.envMapIntensity;
+      courtMat.clearcoat = cfg.surface.clearcoat;
+      courtMat.clearcoatRoughness = cfg.surface.clearcoatRoughness;
+      courtMat.needsUpdate = true;
+
+      curbMat.color.setHex(cfg.surface.curbColor);
+      roofDeckMat.color.setHex(cfg.surface.deckColor);
+
+      // Palette & Scenery groups
+      hoopSteelMat.color.setHex(cfg.palette.hoopSteelColor);
+      padMat.color.setHex(cfg.palette.padColor);
+      padAccentMat.color.setHex(cfg.palette.padAccentColor);
+      fenceGroup.visible = cfg.palette.fenceVisible;
+      treeMat.color.setHex(cfg.palette.treeLeafColor);
+      trunkMat.color.setHex(cfg.palette.treeTrunkColor);
+      moteMat.color.setHex(cfg.palette.moteColor);
+      moteMat.opacity = cfg.palette.moteOpacity;
+
+      stringLightsGroup.visible = cfg.scenery === 'rooftop';
+      cityGroup.visible = cfg.scenery === 'rooftop' || cfg.scenery === 'night_park';
+      wtGroup.visible = cfg.scenery === 'rooftop';
+      buildingBodyMat.emissiveIntensity = cfg.scenery === 'night_park' ? 1.35 : 0.85;
+
+      nightParkGroup.visible = cfg.scenery === 'night_park';
+      for (let i = 0; i < nightSpotLights.length; i++) {
+        nightSpotLights[i].intensity =
+          cfg.scenery === 'night_park' ? cfg.lighting.spotlightIntensity : 0;
+      }
+
+      beachGroup.visible = cfg.scenery === 'beach';
+      indoorGroup.visible = cfg.scenery === 'indoor';
+      for (let i = 0; i < indoorSpotLights.length; i++) {
+        indoorSpotLights[i].intensity =
+          cfg.scenery === 'indoor' ? cfg.lighting.spotlightIntensity : 0;
+      }
+    };
+
+    const applyBallSkin = (skinId: BallSkinId) => {
+      const meta = BALL_SKINS[skinId] ?? BALL_SKINS.classic;
+      if (skinId === 'classic') {
+        ballMat.map = pbr.ballAlbedo;
+      } else {
+        let tex = ballSkinCache.get(skinId);
+        if (!tex) {
+          tex = createBallSkinTexture(skinId, maxAniso);
+          ballSkinCache.set(skinId, tex);
+        }
+        ballMat.map = tex;
+      }
+      ballMat.metalness = meta.metalness;
+      ballMat.roughness = meta.roughness;
+      ballMat.envMapIntensity = meta.envMapIntensity;
+      ballMat.needsUpdate = true;
+    };
+
+    applyCourtTheme(appliedCourtId);
+    applyBallSkin(appliedCustomization.ballSkinId);
+
     let appliedQuality: GraphicsQuality = graphicsQualityRef.current;
+    let autoQualityTier = 0;
+    let fpsSampleSec = 0;
+    let fpsFrameCount = 0;
+    let autoDowngradeReported = false;
+
+    const isPostProcessingActive = () =>
+      !isSoftwareGl &&
+      (graphicsQualityRef.current === 'high' ||
+        (graphicsQualityRef.current === 'auto' && autoQualityTier < 2));
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -1682,6 +2475,7 @@ export function BasketballScene({
     // 16. Game Loop & Possession State
     let ball = createBallState(START_PLAYER_POS);
     let hasBall = true;
+    let ballHolder: 'player' | 'cpu' | 'none' = 'player';
     let ballPhase: 'in_hand' | 'jumping' | 'flying' = 'in_hand';
     let ballReturning = false;
     let ballReturnTimer = 0;
@@ -1691,6 +2485,24 @@ export function BasketballScene({
     let missNotifiedThisShot = false;
     let shotHadStyleBonus = false;
     let shotReleaseZone: 2 | 3 = 2;
+    let shotShooter: PossessionOwner = 'player';
+    let shotSeqId = 0;
+    let ballBlockedThisShot = false;
+
+    // 1v1 & Defender State
+    let matchState: Match1v1State = createMatch1v1State(
+      targetPointsRef.current,
+      difficultyRef.current,
+    );
+    let currentContestLevel: ContestLevel = 'open';
+    let ankleBreakerBuffTimer = 0;
+    let postBasketResetTimer = 0;
+    let playerMatchBlocks = 0;
+    let playerMatchSteals = 0;
+    let playerMatchAnkleBreakers = 0;
+    let hasShownDefenseHint = false;
+    let pendingCpuShotEval: ShotMeterEval | null = null;
+    let lastSyncedMatchKey = '';
 
     // Shot Meter state
     let shotChargeSec = 0;
@@ -1704,6 +2516,8 @@ export function BasketballScene({
     let lastHudHasBall = true;
     let lastHudStyle = false;
     let lastHudStamina = 1;
+    let lastHudContest: ContestLevel = 'open';
+    let lastHudAnkleBuff = false;
     let staminaSyncTimer = 0;
 
     // Rim spring physics
@@ -1717,8 +2531,39 @@ export function BasketballScene({
     let hitStopTimer = 0;
     let fovPulse = 0;
     let sprintFovOffset = 0;
-    let fireTrailTimer = 0;
-    let elapsedTotal = 0;
+    // Instant Replay Ring Buffer (zero GC)
+    const replayBuffer = createReplayBuffer(REPLAY_CAPACITY);
+    const scratchRecordFrame = createReplayFrameSlot();
+    const scratchSampleFrame = createReplayFrameSlot();
+    let capturedClip: CapturedReplayClip | null = null;
+    let pendingHighlight: {
+      kind: ReplayHighlightKind;
+      delayTimer: number;
+      focusPos: Vec3;
+    } | null = null;
+    let replayPlaybackActive = false;
+    let replayElapsed = 0;
+    let replayEndHoldTimer = 0;
+    let prevShotInFlight = false;
+
+    const HIGHLIGHT_PRIORITY: Record<ReplayHighlightKind, number> = {
+      three_swish: 1,
+      ankle_breaker: 2,
+      block: 3,
+      dunk: 4,
+      game_winner: 5,
+    };
+
+    const armHighlight = (kind: ReplayHighlightKind, delaySec: number, focusPos: Vec3) => {
+      if (pendingHighlight && HIGHLIGHT_PRIORITY[pendingHighlight.kind] > HIGHLIGHT_PRIORITY[kind]) {
+        return;
+      }
+      pendingHighlight = {
+        kind,
+        delayTimer: delaySec,
+        focusPos: { ...focusPos },
+      };
+    };
 
     const projectWorldToScreen = (pos: Vec3): { x: number; y: number } => {
       _vec3A.set(pos.x, pos.y, pos.z).project(camera);
@@ -1730,41 +2575,187 @@ export function BasketballScene({
       };
     };
 
-    const resetMatchState = () => {
-      inputController.clearAll();
-      movementState.pos = { ...START_PLAYER_POS };
-      movementState.velX = 0;
-      movementState.velZ = 0;
-      movementState.speed = 0;
-      movementState.stamina = 1;
-      movementState.staminaExhausted = false;
-      movementState.isSprinting = false;
-      movementState.isHardCut = false;
-      movementState.hardCutTimer = 0;
-      movementState.moveTier = 'idle';
+    const emitMatchStateIfChanged = (force = false) => {
+      if (modeRef.current !== '1v1') return;
+      const clockInt = Math.ceil(matchState.shotClock);
+      const checkActive = matchState.checkBallTimer > 0;
+      const defHint =
+        matchState.possession === 'cpu' && !hasShownDefenseHint && matchState.winner === null;
+      const key = `${matchState.playerScore}:${matchState.cpuScore}:${clockInt}:${matchState.possession}:${matchState.needsClear}:${checkActive}:${playerMatchBlocks}:${playerMatchSteals}:${playerMatchAnkleBreakers}:${defHint}:${matchState.winner}`;
+      if (!force && key === lastSyncedMatchKey) return;
+      lastSyncedMatchKey = key;
+      onMatchStateSyncRef.current?.({
+        playerScore: matchState.playerScore,
+        cpuScore: matchState.cpuScore,
+        shotClock: clockInt,
+        possession: matchState.possession,
+        needsClear: matchState.needsClear,
+        checkBallActive: checkActive,
+        blocks: playerMatchBlocks,
+        steals: playerMatchSteals,
+        ankleBreakers: playerMatchAnkleBreakers,
+        showDefenseHint: defHint,
+        winner: matchState.winner,
+      });
+    };
 
-      playerAnimator.resetAtPosition(START_PLAYER_POS);
-      ball = createBallState(START_PLAYER_POS);
-      ballMesh.scale.set(1, 1, 1);
-      ballMesh.quaternion.identity();
-      hasBall = true;
-      ballPhase = 'in_hand';
-      ballReturning = false;
-      reboundCooldown = 0;
-      missNotifiedThisShot = false;
-      shotHadStyleBonus = false;
+    const applyCheckBallSetup = () => {
       shotChargeSec = 0;
       lastMeterEval = null;
-      currentZonePoints = getShotZonePoints(START_PLAYER_POS.x, START_PLAYER_POS.z);
+      inputController.clearAll();
+      ballReturning = false;
+      ballBlockedThisShot = false;
+      pendingCpuShotEval = null;
+      ankleBreakerBuffTimer = 0;
+      reboundCooldown = 0;
+      postBasketResetTimer = 0;
+
+      if (matchState.possession === 'player') {
+        movementState.pos = { ...CHECK_BALL_OFFENSE_POS };
+        movementState.velX = 0;
+        movementState.velZ = 0;
+        movementState.speed = 0;
+        movementState.isSprinting = false;
+        movementState.isHardCut = false;
+        movementState.hardCutTimer = 0;
+        movementState.moveTier = 'idle';
+        playerAnimator.resetAtPosition(CHECK_BALL_OFFENSE_POS, 'IDLE_DRIBBLE');
+        movementState.facingYaw = playerAnimator.getSnapshot().facingYaw;
+
+        defenderBrain.pos = { ...CHECK_BALL_DEFENSE_POS };
+        defenderBrain.velX = 0;
+        defenderBrain.velZ = 0;
+        defenderBrain.lateralMomentum = 0;
+        defenderBrain.ankleBrokenTimer = 0;
+        defenderBrain.pendingJumpKind = 'none';
+        defenderBrain.stealCooldownTimer = 1.2;
+        opponentAnimator.resetAtPosition(CHECK_BALL_DEFENSE_POS, 'DEF_STANCE');
+        const oppYaw = computeFacingYaw(CHECK_BALL_DEFENSE_POS, CHECK_BALL_OFFENSE_POS);
+        opponentAnimator.setFacingYawImmediate(oppYaw);
+        defenderBrain.facingYaw = oppYaw;
+
+        ball = createBallState(CHECK_BALL_OFFENSE_POS);
+        ballHolder = 'player';
+        hasBall = true;
+        ballPhase = 'in_hand';
+      } else {
+        defenderBrain.pos = { ...CHECK_BALL_OFFENSE_POS };
+        defenderBrain.velX = 0;
+        defenderBrain.velZ = 0;
+        defenderBrain.lateralMomentum = 0;
+        defenderBrain.ankleBrokenTimer = 0;
+        defenderBrain.pendingJumpKind = 'none';
+        defenderBrain.cpuPhase = 'probe';
+        defenderBrain.cpuDecisionTimer = 0.55;
+        defenderBrain.cpuFintCooldown = 0.8;
+        opponentAnimator.resetAtPosition(CHECK_BALL_OFFENSE_POS, 'IDLE_DRIBBLE');
+        defenderBrain.facingYaw = opponentAnimator.getSnapshot().facingYaw;
+
+        movementState.pos = { ...CHECK_BALL_DEFENSE_POS };
+        movementState.velX = 0;
+        movementState.velZ = 0;
+        movementState.speed = 0;
+        movementState.isSprinting = false;
+        movementState.isHardCut = false;
+        movementState.hardCutTimer = 0;
+        movementState.moveTier = 'idle';
+        playerAnimator.resetAtPosition(CHECK_BALL_DEFENSE_POS, 'DEF_STANCE');
+        const plYaw = computeFacingYaw(CHECK_BALL_DEFENSE_POS, CHECK_BALL_OFFENSE_POS);
+        playerAnimator.setFacingYawImmediate(plYaw);
+        movementState.facingYaw = plYaw;
+
+        ball = createBallState(CHECK_BALL_OFFENSE_POS);
+        ballHolder = 'cpu';
+        hasBall = false;
+        ballPhase = 'in_hand';
+      }
+      ballMesh.scale.set(1, 1, 1);
+      ballMesh.quaternion.identity();
+      playerGltfRig?.resetAnimation(playerAnimator.getSnapshot().state);
+      opponentGltfRig?.resetAnimation(opponentAnimator.getSnapshot().state);
+    };
+
+    const resetMatchState = () => {
+      inputController.clearAll();
+      inputController.setDefenseMode(false);
+      clearReplayBuffer(replayBuffer);
+      capturedClip = null;
+      pendingHighlight = null;
+      replayPlaybackActive = false;
+      replayElapsed = 0;
+      replayEndHoldTimer = 0;
+      prevShotInFlight = false;
+      onShotInFlightChangeRef.current?.(false);
+      matchState = createMatch1v1State(targetPointsRef.current, difficultyRef.current);
+      defenderBrain.difficulty = difficultyRef.current;
+      playerMatchBlocks = 0;
+      playerMatchSteals = 0;
+      playerMatchAnkleBreakers = 0;
+      hasShownDefenseHint = false;
+      postBasketResetTimer = 0;
+      ankleBreakerBuffTimer = 0;
+      currentContestLevel = 'open';
+      lastSyncedMatchKey = '';
+
+      if (modeRef.current === '1v1') {
+        applyCheckBallSetup();
+      } else {
+        movementState.pos = { ...START_PLAYER_POS };
+        movementState.velX = 0;
+        movementState.velZ = 0;
+        movementState.speed = 0;
+        movementState.stamina = 1;
+        movementState.staminaExhausted = false;
+        movementState.isSprinting = false;
+        movementState.isHardCut = false;
+        movementState.hardCutTimer = 0;
+        movementState.moveTier = 'idle';
+        playerAnimator.resetAtPosition(START_PLAYER_POS, 'IDLE_DRIBBLE');
+        movementState.facingYaw = playerAnimator.getSnapshot().facingYaw;
+
+        defenderBrain.pos = { ...CHECK_BALL_DEFENSE_POS };
+        defenderBrain.velX = 0;
+        defenderBrain.velZ = 0;
+        defenderBrain.lateralMomentum = 0;
+        defenderBrain.ankleBrokenTimer = 0;
+        defenderBrain.pendingJumpKind = 'none';
+        defenderBrain.stealCooldownTimer = 1.4;
+        opponentAnimator.resetAtPosition(CHECK_BALL_DEFENSE_POS, 'DEF_STANCE');
+        const oppYaw = computeFacingYaw(CHECK_BALL_DEFENSE_POS, START_PLAYER_POS);
+        opponentAnimator.setFacingYawImmediate(oppYaw);
+        defenderBrain.facingYaw = oppYaw;
+
+        ball = createBallState(START_PLAYER_POS);
+        ballMesh.scale.set(1, 1, 1);
+        ballMesh.quaternion.identity();
+        ballHolder = 'player';
+        hasBall = true;
+        ballPhase = 'in_hand';
+        ballReturning = false;
+        reboundCooldown = 0;
+        missNotifiedThisShot = false;
+        shotHadStyleBonus = false;
+        shotChargeSec = 0;
+        lastMeterEval = null;
+      }
+
+      movementState.stamina = 1;
+      movementState.staminaExhausted = false;
+      currentZonePoints = getShotZonePoints(movementState.pos.x, movementState.pos.z);
       currentActionKind = 'shoot';
 
       onHudSyncRef.current({
         zonePoints: currentZonePoints,
         actionKind: 'shoot',
-        hasBall: true,
+        hasBall,
         crossoverStyleActive: false,
         stamina: 1,
+        contestLevel: 'open',
+        ankleBreakerBuff: false,
       });
+      emitMatchStateIfChanged(true);
+      playerGltfRig?.resetAnimation(playerAnimator.getSnapshot().state);
+      opponentGltfRig?.resetAnimation(opponentAnimator.getSnapshot().state);
     };
 
     // Expose imperative touch bridge for React dual-thumb buttons & left joystick overlay
@@ -1854,6 +2845,11 @@ export function BasketballScene({
     };
 
     const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (replayPlaybackActive && (e.code === 'Space' || e.code === 'Escape')) {
+        e.preventDefault();
+        pendingReplayCmdRef.current = 'close';
+        return;
+      }
       if (gameStateRef.current !== 'playing') return;
       if (
         e.code === 'Space' ||
@@ -1904,7 +2900,7 @@ export function BasketballScene({
       renderer.setSize(w, h);
       composer.setSize(w, h);
       bloomPass.resolution.set(w, h);
-      if (graphicsQualityRef.current === 'high' && !isSoftwareGl) {
+      if (isPostProcessingActive()) {
         composer.render();
       } else {
         renderer.render(scene, camera);
@@ -2019,6 +3015,14 @@ export function BasketballScene({
     };
 
     // 18. Main Game & Render Loop
+    let fireTrailTimer = 0;
+    let elapsedTotal = 0;
+    // Note: keep fireTrailTimer/elapsedTotal below if not moved — wait, they were before projectWorldToScreen!
+    // Re-checking: fireTrailTimer and elapsedTotal were replaced above, so ensure they exist right here!
+    // Wait: let's declare them cleanly above in the replay chunk? No, let's check our previous chunk:
+    // In chunk 7 we replaced lines 1915..1925 which REMOVED `let fireTrailTimer = 0; let elapsedTotal = 0;`.
+    // Good catch! Let's include `let fireTrailTimer = 0; let elapsedTotal = 0;` right in tick setup OR put them back in chunk 7!
+    // Better: put them right before `// 18. Main Game & Render Loop`? No, `stepNetPhysics` (line 2273) reads `elapsedTotal` inside its body (called during tick). Putting `let fireTrailTimer = 0; let elapsedTotal = 0;` right here before `tick` works identically.
     let disposed = false;
     let frameId = 0;
     let prevTime = performance.now();
@@ -2031,11 +3035,98 @@ export function BasketballScene({
       prevTime = now;
 
       const curState = gameStateRef.current;
+      const is1v1 = modeRef.current === '1v1';
+      const hasOpponent =
+        is1v1 || (modeRef.current === 'arcade' && arcadeWithDefenderRef.current);
       courtAudio.setWindPaused(curState === 'paused');
 
-      if (kitIdRef.current !== appliedKitId) {
-        appliedKitId = kitIdRef.current;
-        playerRig.applyKit(appliedKitId);
+      // Live Court Switching
+      if (courtIdRef.current !== appliedCourtId) {
+        applyCourtTheme(courtIdRef.current);
+      }
+
+      // Live Customization Updates (Kit, Number, Sneakers, Hair, Headband, Ball Skin)
+      const nextCust = customizationRef.current;
+      if (
+        nextCust.kitId !== appliedCustomization.kitId ||
+        nextCust.jerseyNumber !== appliedCustomization.jerseyNumber ||
+        nextCust.sneakerStyle !== appliedCustomization.sneakerStyle
+      ) {
+        const prevKit = activePlayerKit;
+        activePlayerKit = buildCustomKitAppearance(nextCust);
+        playerRig.applyKitAppearance(activePlayerKit.appearance);
+        playerGltfRig?.applyKitColors(
+          resolveKitColorsFromAppearance(
+            activePlayerKit.appearance,
+            nextCust.kitId,
+            nextCust.jerseyNumber,
+            nextCust.sneakerStyle,
+          ),
+        );
+        prevKit.textures.jersey.dispose();
+        prevKit.textures.shorts.dispose();
+        prevKit.textures.shoe.dispose();
+      }
+      if (
+        nextCust.hairStyle !== appliedCustomization.hairStyle ||
+        nextCust.headbandEnabled !== appliedCustomization.headbandEnabled
+      ) {
+        playerRig.applyCustomLook({
+          hairStyle: nextCust.hairStyle,
+          headbandEnabled: nextCust.headbandEnabled,
+        });
+        playerGltfRig?.applyCustomLook({
+          hairStyle: nextCust.hairStyle,
+          headbandEnabled: nextCust.headbandEnabled,
+        });
+      }
+      if (nextCust.ballSkinId !== appliedCustomization.ballSkinId) {
+        applyBallSkin(nextCust.ballSkinId);
+      }
+      appliedCustomization = { ...nextCust };
+
+      // Replay command handling
+      if (pendingReplayCmdRef.current) {
+        const cmd = pendingReplayCmdRef.current;
+        pendingReplayCmdRef.current = null;
+        if (cmd === 'play' && capturedClip) {
+          replayPlaybackActive = true;
+          replayElapsed = 0;
+          replayEndHoldTimer = 0;
+          inputController.clearAll();
+        } else if (cmd === 'close') {
+          if (replayPlaybackActive) {
+            replayPlaybackActive = false;
+            replayElapsed = 0;
+            replayEndHoldTimer = 0;
+            const livePl = playerAnimator.getSnapshot();
+            syncPlayerRigPose(
+              0.016,
+              livePl.state,
+              playerAnimator.getPose(),
+              movementState.speed,
+              livePl.playerPos,
+              livePl.facingYaw,
+              animBallWorldPos,
+            );
+            const liveOpp = opponentAnimator.getSnapshot();
+            setOpponentRigVisible(hasOpponent || curState === 'title');
+            syncOpponentRigPose(
+              0.016,
+              liveOpp.state,
+              opponentAnimator.getPose(),
+              0,
+              liveOpp.playerPos,
+              liveOpp.facingYaw,
+              oppBallWorldPos,
+            );
+            ballMesh.visible = true;
+            ballMesh.position.set(ball.pos.x, ball.pos.y, ball.pos.z);
+            ballMesh.scale.set(1, 1, 1);
+            rimPivot.rotation.x = rimTiltAngle;
+            onReplayEndedRef.current?.();
+          }
+        }
       }
 
       if (needsResetRef.current) {
@@ -2043,22 +3134,150 @@ export function BasketballScene({
         resetMatchState();
       }
 
+      // Graphics quality & Auto-FPS monitor
       if (graphicsQualityRef.current !== appliedQuality) {
         appliedQuality = graphicsQualityRef.current;
+        autoQualityTier = 0;
+        fpsSampleSec = 0;
+        fpsFrameCount = 0;
+        autoDowngradeReported = false;
+        const nextPr = getEffectivePixelRatio(appliedQuality, autoQualityTier);
+        renderer.setPixelRatio(nextPr);
+        composer.setPixelRatio(nextPr);
         if (!isSoftwareGl) {
-          const mapRes = appliedQuality === 'high' ? 2048 : 1024;
+          const mapRes = appliedQuality === 'high' ? 2048 : appliedQuality === 'auto' && !isMobileViewport ? 2048 : 1024;
           sunLight.shadow.mapSize.set(mapRes, mapRes);
           sunLight.shadow.map?.dispose();
           sunLight.shadow.map = null;
         }
       }
 
+      if (
+        appliedQuality === 'auto' &&
+        !isSoftwareGl &&
+        curState !== 'paused' &&
+        !document.hidden &&
+        autoQualityTier < 2
+      ) {
+        fpsSampleSec += rawDt;
+        fpsFrameCount += 1;
+        if (fpsSampleSec >= 1.6) {
+          const avgFps = fpsFrameCount / fpsSampleSec;
+          fpsSampleSec = 0;
+          fpsFrameCount = 0;
+          if (avgFps < 38 && autoQualityTier === 0) {
+            autoQualityTier = 1;
+            const nextPr = getEffectivePixelRatio('auto', 1);
+            renderer.setPixelRatio(nextPr);
+            composer.setPixelRatio(nextPr);
+            sunLight.shadow.mapSize.set(1024, 1024);
+            sunLight.shadow.map?.dispose();
+            sunLight.shadow.map = null;
+          } else if (avgFps < 36 && autoQualityTier === 1) {
+            autoQualityTier = 2;
+            const nextPr = getEffectivePixelRatio('auto', 2);
+            renderer.setPixelRatio(nextPr);
+            composer.setPixelRatio(nextPr);
+            if (!autoDowngradeReported) {
+              autoDowngradeReported = true;
+              onAutoQualityReducedRef.current?.();
+            }
+          }
+        }
+      }
+
       if (curState !== 'playing') {
         inputController.clearAll();
+        inputController.setDefenseMode(false);
         shotChargeSec = 0;
       }
 
-      if (curState !== 'paused') {
+      if (replayPlaybackActive && capturedClip) {
+        elapsedTotal += rawDt * REPLAY_PLAYBACK_SPEED;
+        replayElapsed += rawDt;
+        const sampleRes = sampleReplayClip(
+          capturedClip,
+          replayElapsed,
+          scratchSampleFrame,
+          REPLAY_PLAYBACK_SPEED,
+        );
+
+        ballMesh.visible = scratchSampleFrame.ballVisible;
+        ballMesh.position.set(
+          scratchSampleFrame.ballPos.x,
+          scratchSampleFrame.ballPos.y,
+          scratchSampleFrame.ballPos.z,
+        );
+        ballMesh.quaternion.set(
+          scratchSampleFrame.ballQuat.x,
+          scratchSampleFrame.ballQuat.y,
+          scratchSampleFrame.ballQuat.z,
+          scratchSampleFrame.ballQuat.w,
+        );
+        ballMesh.scale.set(
+          scratchSampleFrame.ballScale.x,
+          scratchSampleFrame.ballScale.y,
+          scratchSampleFrame.ballScale.z,
+        );
+        rimPivot.rotation.x = scratchSampleFrame.rimTiltAngle;
+
+        syncPlayerRigPose(
+          rawDt * REPLAY_PLAYBACK_SPEED,
+          scratchSampleFrame.playerState,
+          scratchSampleFrame.playerPose,
+          2.2,
+          scratchSampleFrame.playerPos,
+          scratchSampleFrame.playerYaw,
+          animBallWorldPos,
+        );
+        setOpponentRigVisible(scratchSampleFrame.opponentVisible);
+        if (scratchSampleFrame.opponentVisible) {
+          syncOpponentRigPose(
+            rawDt * REPLAY_PLAYBACK_SPEED,
+            scratchSampleFrame.opponentState,
+            scratchSampleFrame.opponentPose,
+            2.2,
+            scratchSampleFrame.opponentPos,
+            scratchSampleFrame.opponentYaw,
+            oppBallWorldPos,
+          );
+        }
+
+        courtRingGroup.visible = false;
+        oppRingMesh.visible = false;
+        clearArcMesh.visible = false;
+        trailMesh.visible = false;
+
+        ballShadow.position.set(ballMesh.position.x, 0.016, ballMesh.position.z);
+        const hNorm = Math.min(1, (Math.max(0.12, ballMesh.position.y) - 0.12) / 4.2);
+        const sScale = 0.88 + hNorm * 1.15;
+        ballShadow.scale.set(sScale, sScale, 1);
+        ballShadowMat.opacity = Math.max(0.06, 0.44 * (1 - hNorm * 0.82));
+
+        stepNetPhysics(rawDt * REPLAY_PLAYBACK_SPEED);
+        stepParticles(rawDt * REPLAY_PLAYBACK_SPEED);
+
+        const fx = capturedClip.focusPos.x;
+        const fy = Math.max(1.25, capturedClip.focusPos.y * 0.8);
+        const fz = capturedClip.focusPos.z;
+        const orbitAngle = -0.58 + sampleRes.progress * 1.35;
+        const camDist = 3.85;
+        const targetCamX = Math.max(-7.3, Math.min(7.3, fx + Math.sin(orbitAngle) * camDist));
+        const targetCamZ = Math.max(-7.3, Math.min(7.3, fz + Math.cos(orbitAngle) * camDist));
+        const targetCamY = Math.max(1.15, fy - 0.45 + sampleRes.progress * 0.45);
+        camera.position.set(targetCamX, targetCamY, targetCamZ);
+        camera.fov = 54;
+        camera.updateProjectionMatrix();
+        camera.lookAt(fx, fy, fz);
+        camera.updateMatrixWorld();
+
+        if (sampleRes.finished) {
+          replayEndHoldTimer += rawDt;
+          if (replayEndHoldTimer >= 0.6) {
+            pendingReplayCmdRef.current = 'close';
+          }
+        }
+      } else if (curState !== 'paused' || pendingHighlight !== null) {
         elapsedTotal += rawDt;
 
         let timeScale = 1.0;
@@ -2101,6 +3320,14 @@ export function BasketballScene({
           tc.mesh.rotation.z = Math.sin(elapsedTotal * 1.15 + tc.phase) * 0.045;
           tc.mesh.rotation.x = Math.cos(elapsedTotal * 0.85 + tc.phase) * 0.025;
         }
+        if (beachGroup.visible) {
+          for (let i = 0; i < palmCrowns.length; i++) {
+            const pc = palmCrowns[i];
+            pc.mesh.rotation.z = Math.sin(elapsedTotal * 1.3 + pc.phase) * 0.055;
+            pc.mesh.rotation.x = Math.cos(elapsedTotal * 0.95 + pc.phase) * 0.035;
+          }
+          foamStrip.position.z = -9.8 + Math.sin(elapsedTotal * 1.4) * 0.28;
+        }
 
         // Rim spring (dunk slam delivers realistic ~14-16 degree flex)
         const rimAccel = -145 * rimTiltAngle - 10.2 * rimTiltVel;
@@ -2121,16 +3348,96 @@ export function BasketballScene({
           rawDt,
         );
 
+        // 1v1 Timers: post-basket delay, check-ball pause, 14s shot clock, ankle-breaker buff
+        if (curState === 'playing') {
+          if (ankleBreakerBuffTimer > 0) {
+            ankleBreakerBuffTimer = Math.max(0, ankleBreakerBuffTimer - simDt);
+          }
+
+          if (is1v1) {
+            if (postBasketResetTimer > 0) {
+              postBasketResetTimer = Math.max(0, postBasketResetTimer - rawDt);
+              if (postBasketResetTimer <= 0 && matchState.winner === null) {
+                applyCheckBallSetup();
+                onCourtCalloutRef.current?.({
+                  kind: 'check_ball',
+                  title: 'CHECK BALL',
+                  subtitle: matchState.possession === 'player' ? 'ТВОЙ МЯЧ' : 'ЗАЩИТА!',
+                  screenPos: projectWorldToScreen({ x: 0, y: 2.1, z: -0.4 }),
+                });
+              }
+            }
+
+            const isClockLive =
+              matchState.winner === null &&
+              postBasketResetTimer <= 0 &&
+              matchState.checkBallTimer <= 0 &&
+              ballPhase === 'in_hand';
+
+            const clockEv = stepMatchClock(matchState, simDt, isClockLive);
+            if (clockEv.clockTick) {
+              courtAudio.playClockTick(clockEv.clockUrgent);
+            }
+            if (clockEv.checkBallEnded) {
+              courtAudio.playWhistle();
+            }
+            if (clockEv.shotClockExpired) {
+              courtAudio.playBuzzer();
+              applyCheckBallSetup();
+              onCourtCalloutRef.current?.({
+                kind: 'shot_clock',
+                title: '14 СЕК!',
+                subtitle: 'СМЕНА ВЛАДЕНИЯ',
+                screenPos: projectWorldToScreen({ x: 0, y: 2.25, z: -1.2 }),
+              });
+            }
+
+            if (matchState.needsClear && matchState.checkBallTimer <= 0) {
+              if (matchState.possession === 'player' && ballHolder === 'player') {
+                if (updateClearStatus(matchState, movementState.pos)) {
+                  onCourtCalloutRef.current?.({
+                    kind: 'cleared',
+                    title: 'ЧИСТО!',
+                    subtitle: 'АТАКУЙ КОЛЬЦО',
+                    screenPos: projectWorldToScreen({
+                      x: movementState.pos.x,
+                      y: 2.35,
+                      z: movementState.pos.z,
+                    }),
+                  });
+                }
+              } else if (matchState.possession === 'cpu' && ballHolder === 'cpu') {
+                updateClearStatus(matchState, defenderBrain.pos);
+              }
+            }
+          }
+        }
+
+        const isCheckBallFreeze =
+          is1v1 && curState === 'playing' && matchState.checkBallTimer > 0;
+        const isPlayerDefending =
+          is1v1 &&
+          curState === 'playing' &&
+          matchState.possession === 'cpu' &&
+          ballHolder === 'cpu';
+
+        inputController.setDefenseMode(isPlayerDefending);
+
         // Input + Free-Roam Movement (only during 'playing')
         const inputSnap = inputController.consumeFrame(now);
         if (curState === 'playing' && inputSnap.cameraCycleEdge) {
           onCameraCycleRequestRef.current?.();
+        }
+        if (isPlayerDefending && (inputSnap.guardHeld || inputSnap.blockEdge || inputSnap.stealEdge)) {
+          hasShownDefenseHint = true;
         }
 
         const camForwardX = camLook.x - camPos.x;
         const camForwardZ = camLook.z - camPos.z;
         const isChargingNow =
           curState === 'playing' &&
+          !isCheckBallFreeze &&
+          ballHolder === 'player' &&
           hasBall &&
           ballPhase === 'in_hand' &&
           !playerAnimator.isMovementLocked() &&
@@ -2138,6 +3445,7 @@ export function BasketballScene({
 
         const lockedLocomotion =
           curState !== 'playing' ||
+          isCheckBallFreeze ||
           playerAnimator.isMovementLocked() ||
           isChargingNow ||
           ballPhase === 'jumping';
@@ -2153,6 +3461,14 @@ export function BasketballScene({
             hasBall,
             lockedInAction: lockedLocomotion,
           });
+
+          // When guarding CPU ball-handler, face opponent cleanly for lateral DEF_SLIDE
+          if (isPlayerDefending && !lockedLocomotion) {
+            const faceCpuYaw = computeFacingYaw(movementState.pos, defenderBrain.pos);
+            if (inputSnap.guardHeld || movementState.speed < 4.35) {
+              movementState.facingYaw = faceCpuYaw;
+            }
+          }
         }
 
         currentZonePoints = getShotZonePoints(movementState.pos.x, movementState.pos.z);
@@ -2162,12 +3478,14 @@ export function BasketballScene({
           movementState.velZ,
           movementState.isSprinting,
           movementState.stamina,
-          hasBall,
+          hasBall && ballHolder === 'player',
         );
 
-        // Trigger Actions from Input Snapshot
+        // Player Offense Actions
         if (
           curState === 'playing' &&
+          !isCheckBallFreeze &&
+          ballHolder === 'player' &&
           hasBall &&
           ballPhase === 'in_hand' &&
           !playerAnimator.isMovementLocked()
@@ -2179,10 +3497,26 @@ export function BasketballScene({
             const isDunk = currentActionKind === 'dunk';
             if (isDunk && playerAnimator.triggerDunk()) {
               ballPhase = 'jumping';
+              shotShooter = 'player';
               onFirstThrowRef.current();
+              if (hasOpponent) {
+                notifyDefenderOfShot(
+                  defenderBrain,
+                  movementState.pos,
+                  opponentAnimator.getSnapshot().state,
+                );
+              }
             } else if (playerAnimator.triggerLayup()) {
               ballPhase = 'jumping';
+              shotShooter = 'player';
               onFirstThrowRef.current();
+              if (hasOpponent) {
+                notifyDefenderOfShot(
+                  defenderBrain,
+                  movementState.pos,
+                  opponentAnimator.getSnapshot().state,
+                );
+              }
             }
           } else if (inputSnap.fintEdge) {
             shotChargeSec = 0;
@@ -2200,11 +3534,54 @@ export function BasketballScene({
             );
             if (playerAnimator.triggerFint(fintKind, worldMove.x, worldMove.z)) {
               triggerHaptic(12);
+              if (hasOpponent) {
+                const oppState = opponentAnimator.getSnapshot().state;
+                if (
+                  tryTriggerAnkleBreaker(
+                    defenderBrain,
+                    movementState.pos,
+                    fintKind,
+                    worldMove.x,
+                    worldMove.z,
+                    oppState,
+                  ) &&
+                  opponentAnimator.triggerAnkleBroken()
+                ) {
+                  ankleBreakerBuffTimer = 3.2;
+                  playerMatchAnkleBreakers += 1;
+                  emitFloorDust(defenderBrain.pos, 4.2);
+                  courtAudio.playShoeSqueak(0.95);
+                  courtAudio.playCrowdReaction('hype');
+                  camTrauma = Math.min(0.78, camTrauma + 0.28);
+                  triggerHaptic([20, 18, 28]);
+                  armHighlight('ankle_breaker', 0.55, {
+                    x: (movementState.pos.x + defenderBrain.pos.x) * 0.5,
+                    y: 1.35,
+                    z: (movementState.pos.z + defenderBrain.pos.z) * 0.5,
+                  });
+                  onCourtCalloutRef.current?.({
+                    kind: 'ankle_breaker',
+                    title: 'ANKLE BREAKER!',
+                    subtitle: 'ОТКРЫТЫЙ БРОСОК',
+                    screenPos: projectWorldToScreen({
+                      x: defenderBrain.pos.x,
+                      y: 2.15,
+                      z: defenderBrain.pos.z,
+                    }),
+                  });
+                }
+              }
             }
           } else if (inputSnap.pumpFakeEdge) {
             shotChargeSec = 0;
             playerAnimator.cancelHoldAim();
-            playerAnimator.triggerPumpFake();
+            if (playerAnimator.triggerPumpFake() && hasOpponent) {
+              notifyDefenderOfPumpFake(
+                defenderBrain,
+                movementState.pos,
+                opponentAnimator.getSnapshot().state,
+              );
+            }
           } else if (isChargingNow) {
             shotChargeSec += simDt;
             const meterVal = computeShotMeterValue(shotChargeSec);
@@ -2221,10 +3598,11 @@ export function BasketballScene({
               isMoving: movementState.speed > 0.75,
               styleBonus: playerAnimator.isStyleBonusActive(),
               stamina: movementState.stamina,
+              contestLevel: hasOpponent ? currentContestLevel : 'open',
+              ankleBreakerBuff: ankleBreakerBuffTimer > 0,
             });
             lastMeterEval = evaluateShotMeter(meterVal, greenWin);
 
-            // Trigger fadeaway after step-back or when fading away from hoop
             const toRimX = COURT_CONSTANTS.RIM_X - movementState.pos.x;
             const toRimZ = COURT_CONSTANTS.RIM_Z - movementState.pos.z;
             const movingAway =
@@ -2238,7 +3616,15 @@ export function BasketballScene({
 
             if (playerAnimator.triggerShot(useFadeaway)) {
               ballPhase = 'jumping';
+              shotShooter = 'player';
               onFirstThrowRef.current();
+              if (hasOpponent) {
+                notifyDefenderOfShot(
+                  defenderBrain,
+                  movementState.pos,
+                  opponentAnimator.getSnapshot().state,
+                );
+              }
               if (lastMeterEval.grade === 'perfect') {
                 courtAudio.playGreenRelease();
                 triggerHaptic([14, 24, 14]);
@@ -2258,9 +3644,60 @@ export function BasketballScene({
           shotChargeSec = 0;
         }
 
-        // Manual Ball Recall ("МЯЧ" / F)
+        // Player Defense Actions (when defending CPU in 1v1, or jumping for block/rebound)
+        if (curState === 'playing' && !isCheckBallFreeze && is1v1 && !hasBall) {
+          if (inputSnap.blockEdge) {
+            if (playerAnimator.triggerDefBlock()) {
+              triggerHaptic(14);
+            }
+          } else if (inputSnap.stealEdge && isPlayerDefending && ballPhase === 'in_hand') {
+            if (playerAnimator.triggerDefReach()) {
+              const distToCpu = Math.hypot(
+                movementState.pos.x - defenderBrain.pos.x,
+                movementState.pos.z - defenderBrain.pos.z,
+              );
+              const oppStateNow = opponentAnimator.getSnapshot().state;
+              const cpuCanBeStolen =
+                oppStateNow !== 'JUMP_SHOT' &&
+                oppStateNow !== 'FADEAWAY' &&
+                oppStateNow !== 'LAYUP' &&
+                oppStateNow !== 'DUNK' &&
+                oppStateNow !== 'RIM_HANG';
+
+              if (cpuCanBeStolen && distToCpu <= 1.48) {
+                const stealSuccess = distToCpu <= 1.24 || Math.random() < 0.72;
+                if (stealSuccess) {
+                  playerMatchSteals += 1;
+                  ballHolder = 'player';
+                  hasBall = true;
+                  ballPhase = 'in_hand';
+                  ballReturning = false;
+                  applyMatchTurnover(matchState, 'player', 'steal');
+                  playerAnimator.triggerCatchRebound();
+                  courtAudio.playSteal();
+                  courtAudio.playCrowdReaction('normal');
+                  camTrauma = Math.min(0.7, camTrauma + 0.36);
+                  triggerHaptic([22, 16]);
+                  onCourtCalloutRef.current?.({
+                    kind: 'steal',
+                    title: 'ПЕРЕХВАТ!',
+                    subtitle: 'ВЫЙДИ ЗА ДУГУ!',
+                    screenPos: projectWorldToScreen({
+                      x: movementState.pos.x,
+                      y: 2.25,
+                      z: movementState.pos.z,
+                    }),
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        // Manual Ball Recall ("МЯЧ" / F) — available in Arcade & Practice only
         if (
           curState === 'playing' &&
+          !is1v1 &&
           !hasBall &&
           ballPhase === 'flying' &&
           !ballReturning &&
@@ -2274,27 +3711,368 @@ export function BasketballScene({
           ballReturnStart.z = ball.pos.z;
         }
 
+        // Step Opponent / Defender AI & Animations
+        if ((curState === 'title' && !lockerPreviewActiveRef.current) || (hasOpponent && curState === 'playing')) {
+          setOpponentRigVisible(true);
+          oppRingMesh.visible = curState === 'playing';
+
+          if (curState === 'title') {
+            defenderBrain.pos = { ...CHECK_BALL_DEFENSE_POS };
+            opponentAnimator.resetAtPosition(CHECK_BALL_DEFENSE_POS, 'DEF_STANCE');
+            const previewYaw = computeFacingYaw(CHECK_BALL_DEFENSE_POS, START_PLAYER_POS);
+            opponentAnimator.setFacingYawImmediate(previewYaw);
+            const titleOppEv = opponentAnimator.step(simDt, {
+              moveTier: 'idle',
+              speed: 0,
+              isHardCut: false,
+              hasBall: false,
+              worldPos: defenderBrain.pos,
+              facingYaw: previewYaw,
+              isDefending: true,
+              isDefensiveSlide: false,
+            });
+            void titleOppEv;
+            const oppSnap = opponentAnimator.getSnapshot();
+            syncOpponentRigPose(
+              simDt,
+              oppSnap.state,
+              opponentAnimator.getPose(),
+              0,
+              oppSnap.playerPos,
+              oppSnap.facingYaw,
+              oppBallWorldPos,
+            );
+            oppRingMesh.position.set(oppSnap.playerPos.x, 0.021, oppSnap.playerPos.z);
+          } else {
+            const oppSnapBefore = opponentAnimator.getSnapshot();
+            if (!isCheckBallFreeze && postBasketResetTimer <= 0) {
+              const cpuRole: 'defense' | 'offense' | 'rebound' =
+                ballPhase === 'flying'
+                  ? 'rebound'
+                  : ballHolder === 'cpu'
+                    ? 'offense'
+                    : 'defense';
+
+              const aiOut = stepDefenderAI(defenderBrain, {
+                dt: simDt,
+                role: cpuRole,
+                opponentPos: movementState.pos,
+                opponentHasBall: ballHolder === 'player',
+                opponentAnimState: playerAnimator.getSnapshot().state,
+                ballPos: ball.pos,
+                needsClear: is1v1 ? matchState.needsClear : false,
+                shotClock: is1v1 ? matchState.shotClock : 14,
+                animLocked: oppSnapBefore.isMovementLocked,
+                animState: oppSnapBefore.state,
+              });
+
+              if (aiOut.triggerBlock) {
+                opponentAnimator.triggerDefBlock();
+              } else if (aiOut.triggerContest) {
+                opponentAnimator.triggerDefContest();
+              } else if (aiOut.triggerReach) {
+                opponentAnimator.triggerDefReach();
+              }
+
+              // CPU Steal attempt on player
+              if (
+                aiOut.checkStealAttempt &&
+                ballHolder === 'player' &&
+                ballPhase === 'in_hand' &&
+                !playerAnimator.isMovementLocked() &&
+                playerAnimator.getSnapshot().state !== 'HOLD_AIM'
+              ) {
+                courtAudio.playSteal();
+                camTrauma = Math.min(0.65, camTrauma + 0.34);
+                triggerHaptic([18, 22]);
+                if (is1v1) {
+                  ballHolder = 'cpu';
+                  hasBall = false;
+                  ballPhase = 'in_hand';
+                  applyMatchTurnover(matchState, 'cpu', 'steal');
+                  opponentAnimator.triggerCatchRebound();
+                  onCourtCalloutRef.current?.({
+                    kind: 'steal',
+                    title: 'ПЕРЕХВАТ!',
+                    subtitle: 'МЯЧ У СОПЕРНИКА',
+                    screenPos: projectWorldToScreen({
+                      x: defenderBrain.pos.x,
+                      y: 2.25,
+                      z: defenderBrain.pos.z,
+                    }),
+                  });
+                } else {
+                  // Arcade with defender: knocks ball loose without flipping possession
+                  hasBall = false;
+                  ballHolder = 'none';
+                  ballPhase = 'flying';
+                  reboundCooldown = 0.42;
+                  missNotifiedThisShot = true;
+                  const awayX = movementState.pos.x - defenderBrain.pos.x;
+                  const awayZ = movementState.pos.z - defenderBrain.pos.z;
+                  const aLen = Math.hypot(awayX, awayZ) || 1;
+                  launchBall(
+                    ball,
+                    { x: animBallWorldPos.x, y: 0.95, z: animBallWorldPos.z },
+                    { x: (awayX / aLen) * 2.4, y: 2.3, z: (awayZ / aLen) * 2.4 },
+                    undefined,
+                    false,
+                  );
+                  ball.result = 'miss';
+                  ball.resultEmitted = true;
+                  onCourtCalloutRef.current?.({
+                    kind: 'steal',
+                    title: 'ПЕРЕХВАТ!',
+                    subtitle: 'ПОДБЕРИ МЯЧ',
+                    screenPos: projectWorldToScreen({
+                      x: movementState.pos.x,
+                      y: 2.25,
+                      z: movementState.pos.z,
+                    }),
+                  });
+                }
+              }
+
+              // CPU Offense triggers (fint, dunk, layup, jump shot)
+              if (
+                cpuRole === 'offense' &&
+                ballHolder === 'cpu' &&
+                ballPhase === 'in_hand' &&
+                !oppSnapBefore.isMovementLocked
+              ) {
+                if (aiOut.triggerDunk && opponentAnimator.triggerDunk()) {
+                  ballPhase = 'jumping';
+                  shotShooter = 'cpu';
+                  shotReleaseZone = 2;
+                  pendingCpuShotEval = null;
+                } else if (aiOut.triggerLayup && opponentAnimator.triggerLayup()) {
+                  ballPhase = 'jumping';
+                  shotShooter = 'cpu';
+                  shotReleaseZone = 2;
+                  pendingCpuShotEval = null;
+                } else if (aiOut.triggerShot) {
+                  let cpuEval = aiOut.triggerShot.eval;
+                  // Honest player contest reduces CPU perfect shot consistency
+                  const plContest = evaluateShotContest(
+                    defenderBrain.pos,
+                    movementState.pos,
+                    playerAnimator.getSnapshot().state,
+                  );
+                  if (plContest.level === 'smothered' && cpuEval.grade === 'perfect' && Math.random() < 0.62) {
+                    cpuEval = {
+                      grade: 'late',
+                      meterValue: 0.91,
+                      delta: 0.17,
+                      errorOutside: 0.08,
+                    };
+                  } else if (plContest.level === 'contested' && cpuEval.grade === 'perfect' && Math.random() < 0.30) {
+                    cpuEval = {
+                      grade: 'early',
+                      meterValue: 0.56,
+                      delta: -0.18,
+                      errorOutside: 0.06,
+                    };
+                  }
+                  if (opponentAnimator.triggerShot(aiOut.triggerShot.isFadeaway)) {
+                    ballPhase = 'jumping';
+                    shotShooter = 'cpu';
+                    shotReleaseZone = getShotZonePoints(defenderBrain.pos.x, defenderBrain.pos.z);
+                    pendingCpuShotEval = cpuEval;
+                  }
+                } else if (aiOut.triggerFint) {
+                  opponentAnimator.triggerFint(aiOut.triggerFint, aiOut.moveX, aiOut.moveZ);
+                }
+              }
+
+              const oppEvents = opponentAnimator.step(simDt, {
+                moveTier: aiOut.moveTier,
+                speed: aiOut.speed,
+                isHardCut: false,
+                hasBall: ballHolder === 'cpu',
+                worldPos: defenderBrain.pos,
+                facingYaw: aiOut.facingYaw,
+                isDefending: cpuRole === 'defense',
+                isDefensiveSlide: aiOut.isDefensiveSlide,
+              });
+              const oppSnapAfter = opponentAnimator.getSnapshot();
+              if (oppSnapAfter.isMovementLocked) {
+                defenderBrain.pos.x = oppSnapAfter.playerPos.x;
+                defenderBrain.pos.z = oppSnapAfter.playerPos.z;
+              }
+              if (oppEvents.dribbleBounce && ballHolder === 'cpu') {
+                courtAudio.playDribbleBounce(oppEvents.dribbleIntensity * 0.72);
+              }
+              if (oppEvents.shoeSqueak) {
+                courtAudio.playShoeSqueak(0.45);
+              }
+              if (oppEvents.strideDust || oppEvents.landDust) {
+                emitFloorDust(oppSnapAfter.playerPos, oppEvents.landDust ? 2.2 : 1.1);
+              }
+
+              // CPU Dunk Slam or Jump/Layup Release
+              if (oppEvents.dunkSlam && shotShooter === 'cpu' && ballPhase === 'jumping') {
+                ballHolder = 'none';
+                ballPhase = 'flying';
+                ballBlockedThisShot = false;
+                reboundCooldown = 0.42;
+                missNotifiedThisShot = false;
+                shotSeqId += 1;
+                launchBall(
+                  ball,
+                  {
+                    x: COURT_CONSTANTS.RIM_X,
+                    y: COURT_CONSTANTS.RIM_Y + 0.1,
+                    z: COURT_CONSTANTS.RIM_Z,
+                  },
+                  { x: 0, y: -7.4, z: 0 },
+                  undefined,
+                  true,
+                );
+                ballMesh.scale.set(1, 1, 1);
+                rimTiltVel -= 9.5;
+                hitStopTimer = 0.12;
+                camTrauma = Math.max(camTrauma, 0.68);
+                courtAudio.playDunkSlam();
+              }
+              if (oppEvents.release && shotShooter === 'cpu' && ballPhase === 'jumping') {
+                ballHolder = 'none';
+                ballPhase = 'flying';
+                ballBlockedThisShot = false;
+                reboundCooldown = 0.38;
+                missNotifiedThisShot = false;
+                shotSeqId += 1;
+
+                const oppOrigin: Vec3 = {
+                  x: oppBallWorldPos.x,
+                  y: oppBallWorldPos.y,
+                  z: oppBallWorldPos.z,
+                };
+                let cpuLaunchVel: Vec3;
+                if (oppEvents.releaseKind === 'layup') {
+                  cpuLaunchVel = computeLayupLaunchVelocity(oppOrigin);
+                } else {
+                  const evalRes: ShotMeterEval = pendingCpuShotEval ?? {
+                    grade: 'early',
+                    meterValue: 0.56,
+                    delta: -0.18,
+                    errorOutside: 0.05,
+                  };
+                  const plan = buildShotPlanFromMeter(
+                    oppOrigin,
+                    evalRes,
+                    oppEvents.releaseKind === 'fadeaway',
+                  );
+                  cpuLaunchVel = solveLaunchVelocityForTarget(oppOrigin, plan.target, plan.flightTime);
+                }
+                pendingCpuShotEval = null;
+                launchBall(ball, oppOrigin, cpuLaunchVel, undefined, false);
+                ballMesh.scale.set(1, 1, 1);
+                courtAudio.playWhoosh();
+              }
+            } else {
+              // Frozen during Check-Ball or post-basket pose
+              opponentAnimator.step(simDt, {
+                moveTier: 'idle',
+                speed: 0,
+                isHardCut: false,
+                hasBall: ballHolder === 'cpu',
+                worldPos: defenderBrain.pos,
+                facingYaw: defenderBrain.facingYaw,
+                isDefending: matchState.possession === 'player',
+                isDefensiveSlide: false,
+              });
+            }
+
+            const oppSnapFinal = opponentAnimator.getSnapshot();
+            const oppSpeed = Math.hypot(defenderBrain.velX, defenderBrain.velZ);
+            syncOpponentRigPose(
+              simDt,
+              oppSnapFinal.state,
+              opponentAnimator.getPose(),
+              oppSpeed,
+              oppSnapFinal.playerPos,
+              oppSnapFinal.facingYaw,
+              oppBallWorldPos,
+            );
+            oppRingMesh.position.set(oppSnapFinal.playerPos.x, 0.021, oppSnapFinal.playerPos.z);
+          }
+        } else {
+          setOpponentRigVisible(false);
+          oppRingMesh.visible = false;
+        }
+
+        // Light body separation when both characters are active & grounded
+        if (hasOpponent && curState === 'playing' && !isCheckBallFreeze) {
+          const pS = playerAnimator.getSnapshot().state;
+          const oS = opponentAnimator.getSnapshot().state;
+          const pAir = pS === 'DUNK' || pS === 'RIM_HANG' || pS === 'LAYUP';
+          const oAir = oS === 'DUNK' || oS === 'RIM_HANG' || oS === 'LAYUP';
+          if (!pAir && !oAir) {
+            const dx = movementState.pos.x - defenderBrain.pos.x;
+            const dz = movementState.pos.z - defenderBrain.pos.z;
+            const d = Math.hypot(dx, dz);
+            const minSep = 0.66;
+            if (d > 1e-4 && d < minSep) {
+              const push = (minSep - d) * 0.5;
+              const nx = dx / d;
+              const nz = dz / d;
+              const nextP = resolveCourtCollisions({
+                x: movementState.pos.x + nx * push,
+                y: 0,
+                z: movementState.pos.z + nz * push,
+              });
+              const nextO = resolveCourtCollisions({
+                x: defenderBrain.pos.x - nx * push,
+                y: 0,
+                z: defenderBrain.pos.z - nz * push,
+              });
+              movementState.pos.x = nextP.x;
+              movementState.pos.z = nextP.z;
+              defenderBrain.pos.x = nextO.x;
+              defenderBrain.pos.z = nextO.z;
+            }
+          }
+        }
+
+        // Evaluate live shot contest rating for Player HUD
+        if (hasOpponent && curState === 'playing' && (!is1v1 || matchState.possession === 'player')) {
+          if (ankleBreakerBuffTimer > 0) {
+            currentContestLevel = 'open';
+          } else {
+            currentContestLevel = evaluateShotContest(
+              movementState.pos,
+              defenderBrain.pos,
+              opponentAnimator.getSnapshot().state,
+            ).level;
+          }
+        } else {
+          currentContestLevel = 'open';
+        }
+
         // Step Skeletal Player Animation
         const animEvents = playerAnimator.step(simDt, {
           moveTier: movementState.moveTier,
           speed: movementState.speed,
           isHardCut: movementState.isHardCut,
-          hasBall,
+          hasBall: hasBall && ballHolder === 'player',
           worldPos: movementState.pos,
           facingYaw: movementState.facingYaw,
+          isDefending: isPlayerDefending,
+          isDefensiveSlide: isPlayerDefending && (inputSnap.guardHeld || movementState.speed > 0.25),
         });
         const animSnap = playerAnimator.getSnapshot();
         const playerPose = playerAnimator.getPose();
 
-        // Keep movementState position in sync with authored displacement (Step-Back, Spin, Layup, Dunk)
         if (animSnap.isMovementLocked) {
           movementState.pos.x = animSnap.playerPos.x;
           movementState.pos.z = animSnap.playerPos.z;
         }
 
-        applyPlayerPoseToRig(
-          playerRig,
+        syncPlayerRigPose(
+          simDt,
+          animSnap.state,
           playerPose,
+          movementState.speed,
           animSnap.playerPos,
           animSnap.facingYaw,
           animBallWorldPos,
@@ -2330,50 +4108,118 @@ export function BasketballScene({
           triggerHaptic(22);
         }
 
-        // Slam Dunk Release at Rim Apex! (14-16 deg rim bend)
-        if (animEvents.dunkSlam && ballPhase === 'jumping') {
+        // Slam Dunk Release at Rim Apex! (with rare block check if defender protects rim)
+        if (animEvents.dunkSlam && shotShooter === 'player' && ballPhase === 'jumping') {
           hasBall = false;
+          ballHolder = 'none';
           ballPhase = 'flying';
           ballReturning = false;
+          ballBlockedThisShot = false;
           reboundCooldown = 0.42;
           missNotifiedThisShot = false;
-          launchBall(
-            ball,
-            {
+          shotSeqId += 1;
+
+          let cpuBlockedDunk = false;
+          if (hasOpponent) {
+            const oppState = opponentAnimator.getSnapshot().state;
+            if (oppState === 'DEF_BLOCK' || oppState === 'DEF_CONTEST') {
+              const contest = evaluateShotContest(movementState.pos, defenderBrain.pos, oppState);
+              if (Math.random() < contest.blockChance * 0.45) {
+                cpuBlockedDunk = true;
+              }
+            }
+          }
+
+          if (cpuBlockedDunk) {
+            ballBlockedThisShot = true;
+            missNotifiedThisShot = true;
+            const outX = (Math.random() - 0.5) * 3.2;
+            launchBall(
+              ball,
+              {
+                x: COURT_CONSTANTS.RIM_X,
+                y: COURT_CONSTANTS.RIM_Y + 0.1,
+                z: COURT_CONSTANTS.RIM_Z + 0.25,
+              },
+              { x: outX, y: 2.2, z: 3.8 },
+              undefined,
+              false,
+            );
+            ball.result = 'miss';
+            ball.resultEmitted = true;
+            hitStopTimer = 0.13;
+            camTrauma = 0.72;
+            courtAudio.playBlock();
+            courtAudio.playCrowdReaction('normal');
+            onShotResolvedRef.current({
+              scorer: 'player',
+              result: 'miss',
+              zonePoints: shotReleaseZone,
+              styleBonus: false,
+              screenPos: projectWorldToScreen({
+                x: COURT_CONSTANTS.RIM_X,
+                y: COURT_CONSTANTS.RIM_Y + 0.2,
+                z: COURT_CONSTANTS.RIM_Z,
+              }),
+            });
+            onCourtCalloutRef.current?.({
+              kind: 'block',
+              title: 'БЛОКШОТ!',
+              subtitle: 'СОПЕРНИК СНЯЛ МЯЧ',
+              screenPos: projectWorldToScreen({
+                x: COURT_CONSTANTS.RIM_X,
+                y: COURT_CONSTANTS.RIM_Y + 0.35,
+                z: COURT_CONSTANTS.RIM_Z,
+              }),
+            });
+          } else {
+            launchBall(
+              ball,
+              {
+                x: COURT_CONSTANTS.RIM_X,
+                y: COURT_CONSTANTS.RIM_Y + 0.1,
+                z: COURT_CONSTANTS.RIM_Z,
+              },
+              { x: 0, y: -7.4, z: 0 },
+              undefined,
+              true,
+            );
+            ballMesh.scale.set(1, 1, 1);
+            rimTiltVel -= 9.8;
+            hitStopTimer = 0.14;
+            camTrauma = 0.82;
+            fovPulse = -4.8;
+            courtAudio.playDunkSlam();
+            if (is1v1) courtAudio.playCrowdReaction('hype');
+            triggerHaptic([45, 22, 22]);
+            emitSwishSparks(
+              { x: COURT_CONSTANTS.RIM_X, y: COURT_CONSTANTS.RIM_Y, z: COURT_CONSTANTS.RIM_Z },
+              true,
+            );
+            armHighlight('dunk', 0.52, {
               x: COURT_CONSTANTS.RIM_X,
-              y: COURT_CONSTANTS.RIM_Y + 0.1,
+              y: COURT_CONSTANTS.RIM_Y - 0.35,
+              z: COURT_CONSTANTS.RIM_Z + 0.35,
+            });
+            const rimScreen = projectWorldToScreen({
+              x: COURT_CONSTANTS.RIM_X,
+              y: COURT_CONSTANTS.RIM_Y + 0.4,
               z: COURT_CONSTANTS.RIM_Z,
-            },
-            { x: 0, y: -7.4, z: 0 },
-            undefined,
-            true,
-          );
-          ballMesh.scale.set(1, 1, 1);
-          rimTiltVel -= 9.8; // bends rim ~15 degrees cleanly
-          hitStopTimer = 0.14;
-          camTrauma = 0.82;
-          fovPulse = -4.8;
-          courtAudio.playDunkSlam();
-          triggerHaptic([45, 22, 22]);
-          emitSwishSparks(
-            { x: COURT_CONSTANTS.RIM_X, y: COURT_CONSTANTS.RIM_Y, z: COURT_CONSTANTS.RIM_Z },
-            true,
-          );
-          const rimScreen = projectWorldToScreen({
-            x: COURT_CONSTANTS.RIM_X,
-            y: COURT_CONSTANTS.RIM_Y + 0.4,
-            z: COURT_CONSTANTS.RIM_Z,
-          });
-          onTimingFeedbackRef.current?.('dunk', rimScreen);
+            });
+            onTimingFeedbackRef.current?.('dunk', rimScreen);
+          }
         }
 
-        // Release Ball from Shooting Hand (Jump Shot / Fadeaway / Layup)
-        if (animEvents.release && ballPhase === 'jumping') {
+        // Release Ball from Player's Shooting Hand (Jump Shot / Fadeaway / Layup)
+        if (animEvents.release && shotShooter === 'player' && ballPhase === 'jumping') {
           hasBall = false;
+          ballHolder = 'none';
           ballPhase = 'flying';
           ballReturning = false;
+          ballBlockedThisShot = false;
           reboundCooldown = 0.38;
           missNotifiedThisShot = false;
+          shotSeqId += 1;
 
           const releaseOrigin: Vec3 = {
             x: animBallWorldPos.x,
@@ -2381,28 +4227,164 @@ export function BasketballScene({
             z: animBallWorldPos.z,
           };
 
-          let launchVel: Vec3;
-          if (animEvents.releaseKind === 'layup') {
-            launchVel = computeLayupLaunchVelocity(releaseOrigin);
-          } else {
-            const evalRes: ShotMeterEval = lastMeterEval ?? {
-              grade: 'perfect',
-              meterValue: 0.74,
-              delta: 0,
-              errorOutside: 0,
-            };
-            const plan = buildShotPlanFromMeter(
-              releaseOrigin,
-              evalRes,
-              animEvents.releaseKind === 'fadeaway',
-            );
-            launchVel = solveLaunchVelocityForTarget(releaseOrigin, plan.target, plan.flightTime);
+          // Check honest mid-air CPU block at release
+          let cpuBlockedShot = false;
+          if (hasOpponent && ankleBreakerBuffTimer <= 0) {
+            const oppState = opponentAnimator.getSnapshot().state;
+            if (oppState === 'DEF_BLOCK' || oppState === 'DEF_CONTEST') {
+              const contest = evaluateShotContest(movementState.pos, defenderBrain.pos, oppState);
+              if (Math.random() < contest.blockChance) {
+                cpuBlockedShot = true;
+              }
+            }
           }
-          lastMeterEval = null;
 
-          launchBall(ball, releaseOrigin, launchVel, undefined, false);
-          ballMesh.scale.set(1, 1, 1);
-          courtAudio.playWhoosh();
+          if (cpuBlockedShot) {
+            lastMeterEval = null;
+            ballBlockedThisShot = true;
+            missNotifiedThisShot = true;
+            const awayX = releaseOrigin.x - defenderBrain.pos.x;
+            const awayZ = releaseOrigin.z - defenderBrain.pos.z;
+            const aLen = Math.hypot(awayX, awayZ) || 1;
+            launchBall(
+              ball,
+              releaseOrigin,
+              {
+                x: (awayX / aLen) * 3.6 + (Math.random() - 0.5) * 1.4,
+                y: 2.1,
+                z: (awayZ / aLen) * 3.6 + 1.6,
+              },
+              undefined,
+              false,
+            );
+            ball.result = 'miss';
+            ball.resultEmitted = true;
+            ballMesh.scale.set(1, 1, 1);
+            hitStopTimer = 0.13;
+            camTrauma = 0.72;
+            courtAudio.playBlock();
+            courtAudio.playCrowdReaction('normal');
+            emitSwishSparks(releaseOrigin, false);
+            onShotResolvedRef.current({
+              scorer: 'player',
+              result: 'miss',
+              zonePoints: shotReleaseZone,
+              styleBonus: false,
+              screenPos: projectWorldToScreen(releaseOrigin),
+            });
+            onCourtCalloutRef.current?.({
+              kind: 'block',
+              title: 'БЛОКШОТ!',
+              subtitle: 'ПЛОТНАЯ ЗАЩИТА',
+              screenPos: projectWorldToScreen({
+                x: releaseOrigin.x,
+                y: releaseOrigin.y + 0.35,
+                z: releaseOrigin.z,
+              }),
+            });
+          } else {
+            let launchVel: Vec3;
+            if (animEvents.releaseKind === 'layup') {
+              launchVel = computeLayupLaunchVelocity(releaseOrigin);
+            } else {
+              const evalRes: ShotMeterEval = lastMeterEval ?? {
+                grade: 'perfect',
+                meterValue: 0.74,
+                delta: 0,
+                errorOutside: 0,
+              };
+              const plan = buildShotPlanFromMeter(
+                releaseOrigin,
+                evalRes,
+                animEvents.releaseKind === 'fadeaway',
+              );
+              launchVel = solveLaunchVelocityForTarget(releaseOrigin, plan.target, plan.flightTime);
+            }
+            lastMeterEval = null;
+
+            launchBall(ball, releaseOrigin, launchVel, undefined, false);
+            ballMesh.scale.set(1, 1, 1);
+            courtAudio.playWhoosh();
+          }
+        }
+
+        // Active Player Mid-Air Block Check on CPU's flying shot (first 0.34s of flight)
+        if (
+          is1v1 &&
+          curState === 'playing' &&
+          ballPhase === 'flying' &&
+          shotShooter === 'cpu' &&
+          !ballBlockedThisShot &&
+          !ball.touchedRim &&
+          !ball.touchedFloor &&
+          !ball.scored &&
+          ball.age <= 0.34 &&
+          animSnap.state === 'DEF_BLOCK' &&
+          animSnap.stateTime >= 0.06 &&
+          animSnap.stateTime <= 0.52
+        ) {
+          if (playerGltfRig) {
+            playerGltfRig.rightPalmAnchor.getWorldPosition(playerPalmWorldPos);
+          } else {
+            playerRig.rightPalmAnchor.getWorldPosition(playerPalmWorldPos);
+          }
+          const palmDist = Math.hypot(
+            playerPalmWorldPos.x - ball.pos.x,
+            playerPalmWorldPos.y - ball.pos.y,
+            playerPalmWorldPos.z - ball.pos.z,
+          );
+          const bodyHorizDist = Math.hypot(
+            movementState.pos.x - ball.pos.x,
+            movementState.pos.z - ball.pos.z,
+          );
+          if (
+            palmDist <= 0.92 ||
+            (bodyHorizDist <= 1.05 && ball.pos.y >= 1.60 && ball.pos.y <= 3.35)
+          ) {
+            ballBlockedThisShot = true;
+            missNotifiedThisShot = true;
+            reboundCooldown = 0.28;
+            playerMatchBlocks += 1;
+
+            const swatX = ball.pos.x - movementState.pos.x;
+            const swatZ = ball.pos.z - movementState.pos.z;
+            const sLen = Math.hypot(swatX, swatZ) || 1;
+            launchBall(
+              ball,
+              ball.pos,
+              {
+                x: (swatX / sLen) * 3.8 + (Math.random() - 0.5) * 1.4,
+                y: 2.35,
+                z: Math.max(1.2, (swatZ / sLen) * 3.2 + 1.8),
+              },
+              undefined,
+              false,
+            );
+            ball.result = 'miss';
+            ball.resultEmitted = true;
+            hitStopTimer = 0.13;
+            camTrauma = 0.78;
+            fovPulse = -3.2;
+            courtAudio.playBlock();
+            courtAudio.playCrowdReaction('hype');
+            emitSwishSparks(ball.pos, false);
+            triggerHaptic([38, 18, 26]);
+            armHighlight('block', 0.55, {
+              x: ball.pos.x,
+              y: Math.max(1.8, ball.pos.y),
+              z: ball.pos.z,
+            });
+            onCourtCalloutRef.current?.({
+              kind: 'block',
+              title: 'БЛОК!',
+              subtitle: 'НАКРЫЛ БРОСОК',
+              screenPos: projectWorldToScreen({
+                x: ball.pos.x,
+                y: ball.pos.y + 0.35,
+                z: ball.pos.z,
+              }),
+            });
+          }
         }
 
         // Flying Ball Physics + Rebound Pickup / Return
@@ -2427,6 +4409,7 @@ export function BasketballScene({
 
             if (ballReturnTimer >= 1) {
               hasBall = true;
+              ballHolder = 'player';
               ballReturning = false;
               ballPhase = 'in_hand';
               playerAnimator.triggerCatchRebound();
@@ -2445,55 +4428,153 @@ export function BasketballScene({
                 courtAudio.playRimClang(ev.impactSpeed);
                 rimTiltVel -= Math.min(4.8, ev.impactSpeed * 0.58);
                 camTrauma = Math.min(0.65, camTrauma + Math.min(0.45, ev.impactSpeed * 0.06));
+                if (is1v1) {
+                  resetShotClockOnRimHit(matchState);
+                }
               } else if (ev.type === 'backboard') {
                 courtAudio.playBackboardHit(ev.impactSpeed);
                 camTrauma = Math.min(0.42, camTrauma + Math.min(0.28, ev.impactSpeed * 0.04));
               } else if (ev.type === 'score' && ev.shotResult) {
-                if (ev.shotResult === 'swish') {
-                  courtAudio.playSwish();
-                  hitStopTimer = 0.11;
-                  fovPulse = -3.4;
-                  playerAnimator.triggerReaction(isOnFireRef.current ? 'on_fire' : 'swish');
-                } else if (ev.shotResult === 'dunk') {
-                  courtAudio.playSwish();
+                if (is1v1) {
+                  const basket = recordMatchBasket(
+                    matchState,
+                    shotShooter,
+                    shotReleaseZone,
+                    shotSeqId,
+                  );
+                  if (basket.violationNeedClear) {
+                    courtAudio.playWhistle();
+                    postBasketResetTimer = 0.55;
+                    onCourtCalloutRef.current?.({
+                      kind: 'need_clear',
+                      title: 'CLEAR!',
+                      subtitle: 'НЕ ВЫШЕЛ ЗА ДУГУ',
+                      screenPos: projectWorldToScreen({
+                        x: COURT_CONSTANTS.RIM_X,
+                        y: COURT_CONSTANTS.RIM_Y + 0.35,
+                        z: COURT_CONSTANTS.RIM_Z,
+                      }),
+                    });
+                  } else if (basket.counted) {
+                    courtAudio.playSwish();
+                    emitSwishSparks(
+                      ev.pos,
+                      ev.shotResult === 'swish' || ev.shotResult === 'dunk',
+                    );
+                    if (ev.shotResult === 'swish') {
+                      hitStopTimer = 0.11;
+                      fovPulse = -3.4;
+                    } else if (ev.shotResult !== 'dunk') {
+                      fovPulse = -1.8;
+                    }
+                    const screenPos = projectWorldToScreen({
+                      x: COURT_CONSTANTS.RIM_X,
+                      y: COURT_CONSTANTS.RIM_Y + 0.35,
+                      z: COURT_CONSTANTS.RIM_Z,
+                    });
+                    if (shotShooter === 'player') {
+                      playerAnimator.triggerReaction(
+                        ev.shotResult === 'swish' ? 'swish' : 'make',
+                      );
+                      if (basket.winner === 'player') {
+                        armHighlight('game_winner', 0.48, {
+                          x: COURT_CONSTANTS.RIM_X,
+                          y: COURT_CONSTANTS.RIM_Y - 0.3,
+                          z: COURT_CONSTANTS.RIM_Z + 0.3,
+                        });
+                      } else if (shotReleaseZone === 3 && ev.shotResult === 'swish') {
+                        armHighlight('three_swish', 0.48, {
+                          x: COURT_CONSTANTS.RIM_X,
+                          y: COURT_CONSTANTS.RIM_Y - 0.2,
+                          z: COURT_CONSTANTS.RIM_Z + 0.3,
+                        });
+                      }
+                      onShotResolvedRef.current({
+                        scorer: 'player',
+                        result: ev.shotResult,
+                        zonePoints: shotReleaseZone,
+                        styleBonus: shotHadStyleBonus,
+                        screenPos,
+                      });
+                    } else {
+                      opponentAnimator.triggerReaction(
+                        ev.shotResult === 'swish' ? 'swish' : 'make',
+                      );
+                      onCourtCalloutRef.current?.({
+                        kind: 'cpu_score',
+                        title: `СОП +${basket.pointsAwarded}`,
+                        subtitle: ev.shotResult === 'swish' ? 'ЧИСТО' : 'МЯЧ В КОЛЬЦЕ',
+                        screenPos,
+                      });
+                      courtAudio.playCrowdReaction('normal');
+                    }
+                    if (basket.winner !== null) {
+                      courtAudio.playBuzzer();
+                      courtAudio.playCrowdReaction('hype');
+                      emitMatchStateIfChanged(true);
+                    } else {
+                      postBasketResetTimer = 0.65;
+                    }
+                  }
+                  shotHadStyleBonus = false;
                 } else {
-                  courtAudio.playSwish();
-                  fovPulse = -1.8;
-                  playerAnimator.triggerReaction(isOnFireRef.current ? 'on_fire' : 'make');
+                  if (ev.shotResult === 'swish') {
+                    courtAudio.playSwish();
+                    hitStopTimer = 0.11;
+                    fovPulse = -3.4;
+                    playerAnimator.triggerReaction(isOnFireRef.current ? 'on_fire' : 'swish');
+                  } else if (ev.shotResult === 'dunk') {
+                    courtAudio.playSwish();
+                  } else {
+                    courtAudio.playSwish();
+                    fovPulse = -1.8;
+                    playerAnimator.triggerReaction(isOnFireRef.current ? 'on_fire' : 'make');
+                  }
+                  emitSwishSparks(
+                    ev.pos,
+                    ev.shotResult === 'swish' || ev.shotResult === 'dunk',
+                  );
+                  if (shotReleaseZone === 3 && ev.shotResult === 'swish') {
+                    armHighlight('three_swish', 0.48, {
+                      x: COURT_CONSTANTS.RIM_X,
+                      y: COURT_CONSTANTS.RIM_Y - 0.2,
+                      z: COURT_CONSTANTS.RIM_Z + 0.3,
+                    });
+                  }
+                  const screenPos = projectWorldToScreen({
+                    x: COURT_CONSTANTS.RIM_X,
+                    y: COURT_CONSTANTS.RIM_Y + 0.35,
+                    z: COURT_CONSTANTS.RIM_Z,
+                  });
+                  onShotResolvedRef.current({
+                    scorer: 'player',
+                    result: ev.shotResult,
+                    zonePoints: shotReleaseZone,
+                    styleBonus: shotHadStyleBonus,
+                    screenPos,
+                  });
+                  shotHadStyleBonus = false;
                 }
-                emitSwishSparks(
-                  ev.pos,
-                  ev.shotResult === 'swish' || ev.shotResult === 'dunk',
-                );
-                const screenPos = projectWorldToScreen({
-                  x: COURT_CONSTANTS.RIM_X,
-                  y: COURT_CONSTANTS.RIM_Y + 0.35,
-                  z: COURT_CONSTANTS.RIM_Z,
-                });
-                onShotResolvedRef.current({
-                  result: ev.shotResult,
-                  zonePoints: shotReleaseZone,
-                  styleBonus: shotHadStyleBonus,
-                  screenPos,
-                });
-                shotHadStyleBonus = false;
               }
             }
 
             if (!ball.scored && ball.result === 'miss' && !missNotifiedThisShot) {
               missNotifiedThisShot = true;
-              playerAnimator.triggerReaction('miss');
-              const screenPos = projectWorldToScreen({
-                x: COURT_CONSTANTS.RIM_X,
-                y: COURT_CONSTANTS.RIM_Y + 0.25,
-                z: COURT_CONSTANTS.RIM_Z,
-              });
-              onShotResolvedRef.current({
-                result: 'miss',
-                zonePoints: shotReleaseZone,
-                styleBonus: false,
-                screenPos,
-              });
+              if (shotShooter === 'player') {
+                playerAnimator.triggerReaction('miss');
+                const screenPos = projectWorldToScreen({
+                  x: COURT_CONSTANTS.RIM_X,
+                  y: COURT_CONSTANTS.RIM_Y + 0.25,
+                  z: COURT_CONSTANTS.RIM_Z,
+                });
+                onShotResolvedRef.current({
+                  scorer: 'player',
+                  result: 'miss',
+                  zonePoints: shotReleaseZone,
+                  styleBonus: false,
+                  screenPos,
+                });
+              }
               shotHadStyleBonus = false;
             }
 
@@ -2507,7 +4588,7 @@ export function BasketballScene({
             }
 
             // Fire trail when В ОГНЕ / ЛЕГЕНДА
-            if (isOnFireRef.current && !ball.touchedFloor && curState === 'playing') {
+            if (isOnFireRef.current && !ball.touchedFloor && curState === 'playing' && shotShooter === 'player') {
               fireTrailTimer += simDt;
               if (fireTrailTimer >= 0.016) {
                 fireTrailTimer = 0;
@@ -2529,65 +4610,197 @@ export function BasketballScene({
               }
             }
 
-            // Auto-Rebound Pickup when running close to the ball
-            const canAutoPickup =
-              reboundCooldown <= 0 &&
-              (ball.touchedFloor || ball.scored || ball.age > 1.35) &&
-              ball.pos.y <= 1.45;
-            if (canAutoPickup) {
-              const distXZ = Math.hypot(
-                ball.pos.x - movementState.pos.x,
-                ball.pos.z - movementState.pos.z,
-              );
-              if (distXZ <= 0.86) {
-                hasBall = true;
-                ballPhase = 'in_hand';
-                ballReturning = false;
-                playerAnimator.triggerCatchRebound();
-                courtAudio.playDribbleBounce(0.55);
-                triggerHaptic(14);
-              }
-            }
+            // Rebound Pickup
+            if (is1v1) {
+              const canLiveRebound =
+                postBasketResetTimer <= 0 &&
+                !ball.scored &&
+                reboundCooldown <= 0 &&
+                (ball.touchedFloor || ball.touchedRim || ball.touchedBackboard || ball.age > 0.95);
 
-            // Safety auto-return if ball settles far away or flies past fence
-            if (
-              !ballReturning &&
-              ballPhase === 'flying' &&
-              (ball.pos.y < -1.5 ||
-                Math.abs(ball.pos.x) > 8.15 ||
-                Math.abs(ball.pos.z) > 8.15 ||
-                (ball.settled && ball.age > 2.2) ||
-                ball.age > 5.0)
-            ) {
-              ballReturning = true;
-              ballReturnTimer = 0;
-              ballReturnStart.x = Math.max(-7.5, Math.min(7.5, ball.pos.x));
-              ballReturnStart.y = Math.max(0.2, ball.pos.y);
-              ballReturnStart.z = Math.max(-7.5, Math.min(7.5, ball.pos.z));
+              if (canLiveRebound) {
+                const playerJumpReb =
+                  animSnap.state === 'DEF_BLOCK' || animSnap.state === 'DEF_CONTEST';
+                const playerMaxY = playerJumpReb ? 2.65 : 1.52;
+                const distPl = Math.hypot(
+                  ball.pos.x - movementState.pos.x,
+                  ball.pos.z - movementState.pos.z,
+                );
+
+                const oppState = opponentAnimator.getSnapshot().state;
+                const oppJumpReb = oppState === 'DEF_BLOCK' || oppState === 'DEF_CONTEST';
+                const oppMaxY = oppJumpReb ? 2.55 : 1.46;
+                const distCpu = Math.hypot(
+                  ball.pos.x - defenderBrain.pos.x,
+                  ball.pos.z - defenderBrain.pos.z,
+                );
+
+                const playerGrab = ball.pos.y <= playerMaxY && distPl <= 0.92;
+                const cpuGrab = ball.pos.y <= oppMaxY && distCpu <= 0.88;
+
+                if (playerGrab || cpuGrab) {
+                  const winnerReb: PossessionOwner =
+                    playerGrab && (!cpuGrab || distPl <= distCpu) ? 'player' : 'cpu';
+
+                  if (winnerReb === 'player') {
+                    hasBall = true;
+                    ballHolder = 'player';
+                    ballPhase = 'in_hand';
+                    ballReturning = false;
+                    playerAnimator.triggerCatchRebound();
+                    courtAudio.playDribbleBounce(0.55);
+                    triggerHaptic(14);
+                    if (matchState.possession !== 'player') {
+                      applyMatchTurnover(matchState, 'player', 'rebound');
+                      onCourtCalloutRef.current?.({
+                        kind: 'need_clear',
+                        title: 'ПОДБОР!',
+                        subtitle: 'ВЫЙДИ ЗА ДУГУ!',
+                        screenPos: projectWorldToScreen({
+                          x: movementState.pos.x,
+                          y: 2.3,
+                          z: movementState.pos.z,
+                        }),
+                      });
+                    } else {
+                      onCourtCalloutRef.current?.({
+                        kind: 'cleared',
+                        title: 'ПОДБОР В АТАКЕ!',
+                        screenPos: projectWorldToScreen({
+                          x: movementState.pos.x,
+                          y: 2.3,
+                          z: movementState.pos.z,
+                        }),
+                      });
+                    }
+                  } else {
+                    hasBall = false;
+                    ballHolder = 'cpu';
+                    ballPhase = 'in_hand';
+                    ballReturning = false;
+                    opponentAnimator.triggerCatchRebound();
+                    courtAudio.playDribbleBounce(0.5);
+                    if (matchState.possession !== 'cpu') {
+                      applyMatchTurnover(matchState, 'cpu', 'rebound');
+                      onCourtCalloutRef.current?.({
+                        kind: 'check_ball',
+                        title: 'ПОДБОР СОПЕРНИКА',
+                        screenPos: projectWorldToScreen({
+                          x: defenderBrain.pos.x,
+                          y: 2.25,
+                          z: defenderBrain.pos.z,
+                        }),
+                      });
+                    }
+                  }
+                }
+              }
+
+              // Safety out-of-bounds recovery in 1v1
+              if (
+                postBasketResetTimer <= 0 &&
+                !ball.scored &&
+                (ball.pos.y < -1.5 ||
+                  Math.abs(ball.pos.x) > 8.15 ||
+                  Math.abs(ball.pos.z) > 8.15 ||
+                  (ball.settled && ball.age > 2.4) ||
+                  ball.age > 5.5)
+              ) {
+                const nextOwner: PossessionOwner =
+                  shotShooter === 'player' ? 'cpu' : 'player';
+                applyMatchTurnover(matchState, nextOwner, 'shot_clock');
+                applyCheckBallSetup();
+              }
+            } else {
+              // Auto-Rebound Pickup in Arcade / Practice
+              const canAutoPickup =
+                reboundCooldown <= 0 &&
+                (ball.touchedFloor || ball.scored || ball.age > 1.35) &&
+                ball.pos.y <= 1.45;
+              if (canAutoPickup) {
+                const distXZ = Math.hypot(
+                  ball.pos.x - movementState.pos.x,
+                  ball.pos.z - movementState.pos.z,
+                );
+                if (distXZ <= 0.86) {
+                  hasBall = true;
+                  ballHolder = 'player';
+                  ballPhase = 'in_hand';
+                  ballReturning = false;
+                  playerAnimator.triggerCatchRebound();
+                  courtAudio.playDribbleBounce(0.55);
+                  triggerHaptic(14);
+                }
+              }
+
+              // Safety auto-return if ball settles far away or flies past fence
+              if (
+                !ballReturning &&
+                ballPhase === 'flying' &&
+                (ball.pos.y < -1.5 ||
+                  Math.abs(ball.pos.x) > 8.15 ||
+                  Math.abs(ball.pos.z) > 8.15 ||
+                  (ball.settled && ball.age > 2.2) ||
+                  ball.age > 5.0)
+              ) {
+                ballReturning = true;
+                ballReturnTimer = 0;
+                ballReturnStart.x = Math.max(-7.5, Math.min(7.5, ball.pos.x));
+                ballReturnStart.y = Math.max(0.2, ball.pos.y);
+                ballReturnStart.z = Math.max(-7.5, Math.min(7.5, ball.pos.z));
+              }
             }
           }
         } else {
-          // Ball in player's hands / dribble
-          ballMesh.position.copy(animBallWorldPos);
-          const sq = playerPose.ballSquash;
-          const sy = 1 - 0.1 * sq;
-          const sxz = 1 + 0.06 * sq;
-          ballMesh.scale.set(sxz, sy, sxz);
-          if (playerPose.ballControl === 'dribble') {
-            ballMesh.rotation.x += rawDt * 2.4;
+          // Ball in active ball-handler's hands / dribble
+          if (ballHolder === 'cpu' && hasOpponent) {
+            ballMesh.position.copy(oppBallWorldPos);
+            const sq = opponentAnimator.getPose().ballSquash;
+            const sy = 1 - 0.1 * sq;
+            const sxz = 1 + 0.06 * sq;
+            ballMesh.scale.set(sxz, sy, sxz);
+            if (opponentAnimator.getPose().ballControl === 'dribble') {
+              ballMesh.rotation.x += rawDt * 2.4;
+            }
+          } else {
+            ballMesh.position.copy(animBallWorldPos);
+            const sq = playerPose.ballSquash;
+            const sy = 1 - 0.1 * sq;
+            const sxz = 1 + 0.06 * sq;
+            ballMesh.scale.set(sxz, sy, sxz);
+            if (playerPose.ballControl === 'dribble') {
+              ballMesh.rotation.x += rawDt * 2.4;
+            }
           }
+        }
+
+        // Sync Glowing Green CLEAR Arc Indicator along 3PT line
+        clearArcMesh.visible =
+          is1v1 &&
+          curState === 'playing' &&
+          matchState.needsClear &&
+          matchState.possession === 'player' &&
+          ballHolder === 'player';
+        if (clearArcMesh.visible) {
+          clearArcMat.opacity = 0.52 + Math.sin(elapsedTotal * 5.2) * 0.24;
         }
 
         // Sync Under-Foot Court Ring + Stamina Arc + Direction Chevron
         courtRingGroup.position.set(animSnap.playerPos.x, 0.022, animSnap.playerPos.z);
         courtRingGroup.visible = curState === 'playing';
         if (curState === 'playing') {
-          if (isLegendaryRef.current) {
+          if (ankleBreakerBuffTimer > 0) {
+            zoneRingMat.color.setHex(0xfde047);
+            zoneRingMat.opacity = 0.98;
+          } else if (isLegendaryRef.current) {
             zoneRingMat.color.setHex(0xff5a1f);
             zoneRingMat.opacity = 0.96;
           } else if (isOnFireRef.current) {
             zoneRingMat.color.setHex(0xf97316);
             zoneRingMat.opacity = 0.94;
+          } else if (isPlayerDefending) {
+            zoneRingMat.color.setHex(0x38bdf8);
+            zoneRingMat.opacity = 0.90;
           } else if (currentZonePoints === 3) {
             zoneRingMat.color.setHex(0xfbbf24);
             zoneRingMat.opacity = 0.94;
@@ -2709,26 +4922,113 @@ export function BasketballScene({
           if (shockwaveTimer <= 0) shockwaveMesh.visible = false;
         }
 
+        // Record frame into zero-GC replay ring buffer & tick pending highlight follow-through
+        if (curState === 'playing' || pendingHighlight !== null) {
+          scratchRecordFrame.t = elapsedTotal;
+          scratchRecordFrame.ballPos.x = ballMesh.position.x;
+          scratchRecordFrame.ballPos.y = ballMesh.position.y;
+          scratchRecordFrame.ballPos.z = ballMesh.position.z;
+          scratchRecordFrame.ballQuat.x = ballMesh.quaternion.x;
+          scratchRecordFrame.ballQuat.y = ballMesh.quaternion.y;
+          scratchRecordFrame.ballQuat.z = ballMesh.quaternion.z;
+          scratchRecordFrame.ballQuat.w = ballMesh.quaternion.w;
+          scratchRecordFrame.ballScale.x = ballMesh.scale.x;
+          scratchRecordFrame.ballScale.y = ballMesh.scale.y;
+          scratchRecordFrame.ballScale.z = ballMesh.scale.z;
+          scratchRecordFrame.ballVisible = ballMesh.visible;
+          scratchRecordFrame.rimTiltAngle = rimTiltAngle;
+          scratchRecordFrame.playerPos.x = animSnap.playerPos.x;
+          scratchRecordFrame.playerPos.y = animSnap.playerPos.y;
+          scratchRecordFrame.playerPos.z = animSnap.playerPos.z;
+          scratchRecordFrame.playerYaw = animSnap.facingYaw;
+          scratchRecordFrame.playerState = animSnap.state;
+          copyPoseInto(scratchRecordFrame.playerPose, playerPose);
+          const oppSnapRec = opponentAnimator.getSnapshot();
+          scratchRecordFrame.opponentVisible = isOpponentRigVisible();
+          scratchRecordFrame.opponentPos.x = oppSnapRec.playerPos.x;
+          scratchRecordFrame.opponentPos.y = oppSnapRec.playerPos.y;
+          scratchRecordFrame.opponentPos.z = oppSnapRec.playerPos.z;
+          scratchRecordFrame.opponentYaw = oppSnapRec.facingYaw;
+          scratchRecordFrame.opponentState = oppSnapRec.state;
+          copyPoseInto(scratchRecordFrame.opponentPose, opponentAnimator.getPose());
+          recordReplayFrame(replayBuffer, scratchRecordFrame);
+
+          if (pendingHighlight !== null) {
+            pendingHighlight.delayTimer -= rawDt;
+            if (pendingHighlight.delayTimer <= 0) {
+              const kind = pendingHighlight.kind;
+              const focus = pendingHighlight.focusPos;
+              pendingHighlight = null;
+              const clip = captureHighlightClip(replayBuffer, kind, focus);
+              if (clip) {
+                capturedClip = clip;
+                onHighlightCapturedRef.current?.(kind);
+              }
+            }
+          }
+        }
+
+        // Shot-in-flight notification for Arcade 00:00 Buzzer-Beater grace window
+        const nowShotInFlight =
+          curState === 'playing' &&
+          shotShooter === 'player' &&
+          (ballPhase === 'jumping' ||
+            (ballPhase === 'flying' &&
+              !ballReturning &&
+              !ball.touchedFloor &&
+              !ball.resultEmitted));
+        if (nowShotInFlight !== prevShotInFlight) {
+          prevShotInFlight = nowShotInFlight;
+          onShotInFlightChangeRef.current?.(nowShotInFlight);
+        }
+
         stepNetPhysics(simDt);
         stepParticles(rawDt);
 
-        // 19. Dynamic 3rd-Person Camera Choreography
+        // 19. Dynamic 3rd-Person Camera Choreography (Title Orbit / Locker Room Showcase / Gameplay)
         if (curState === 'title') {
-          const orbitAng = elapsedTotal * 0.15;
-          const targetCamX = Math.sin(orbitAng) * 4.4 + 0.5;
-          const targetCamY = 1.92 + Math.sin(elapsedTotal * 0.28) * 0.22;
-          const targetCamZ = 2.65 + Math.cos(orbitAng) * 0.9;
-          camPos.x = THREE.MathUtils.damp(camPos.x, targetCamX, 3.2, rawDt);
-          camPos.y = THREE.MathUtils.damp(camPos.y, targetCamY, 3.2, rawDt);
-          camPos.z = THREE.MathUtils.damp(camPos.z, targetCamZ, 3.2, rawDt);
-          camLook.x = THREE.MathUtils.damp(camLook.x, 0, 3.5, rawDt);
-          camLook.y = THREE.MathUtils.damp(camLook.y, 1.92, 3.5, rawDt);
-          camLook.z = THREE.MathUtils.damp(camLook.z, -4.6, 3.5, rawDt);
+          if (lockerPreviewActiveRef.current) {
+            const orbitAng = Math.PI * 0.78 + elapsedTotal * 0.44;
+            const orbitDist = 2.48;
+            const px = animSnap.playerPos.x;
+            const pz = animSnap.playerPos.z;
+            const targetCamX = px + Math.sin(orbitAng) * orbitDist;
+            const targetCamY = 1.22 + Math.sin(elapsedTotal * 0.65) * 0.06;
+            const targetCamZ = pz + Math.cos(orbitAng) * orbitDist;
+            // Offset look slightly right of player so player sits cleanly beside Locker Room drawer
+            const lookOffsetRightX = Math.cos(orbitAng) * 0.46;
+            const lookOffsetRightZ = -Math.sin(orbitAng) * 0.46;
+            camPos.x = THREE.MathUtils.damp(camPos.x, targetCamX, 5.2, rawDt);
+            camPos.y = THREE.MathUtils.damp(camPos.y, targetCamY, 5.2, rawDt);
+            camPos.z = THREE.MathUtils.damp(camPos.z, targetCamZ, 5.2, rawDt);
+            camLook.x = THREE.MathUtils.damp(camLook.x, px + lookOffsetRightX, 5.6, rawDt);
+            camLook.y = THREE.MathUtils.damp(camLook.y, 1.02, 5.6, rawDt);
+            camLook.z = THREE.MathUtils.damp(camLook.z, pz + lookOffsetRightZ, 5.6, rawDt);
+          } else {
+            const orbitAng = elapsedTotal * 0.15;
+            const targetCamX = Math.sin(orbitAng) * 4.4 + 0.5;
+            const targetCamY = 1.92 + Math.sin(elapsedTotal * 0.28) * 0.22;
+            const targetCamZ = 2.65 + Math.cos(orbitAng) * 0.9;
+            camPos.x = THREE.MathUtils.damp(camPos.x, targetCamX, 3.2, rawDt);
+            camPos.y = THREE.MathUtils.damp(camPos.y, targetCamY, 3.2, rawDt);
+            camPos.z = THREE.MathUtils.damp(camPos.z, targetCamZ, 3.2, rawDt);
+            camLook.x = THREE.MathUtils.damp(camLook.x, 0, 3.5, rawDt);
+            camLook.y = THREE.MathUtils.damp(camLook.y, 1.92, 3.5, rawDt);
+            camLook.z = THREE.MathUtils.damp(camLook.z, -4.6, 3.5, rawDt);
+          }
         } else {
           const px = animSnap.playerPos.x;
           const pz = animSnap.playerPos.z;
-          const toRimX = COURT_CONSTANTS.RIM_X - px;
-          const toRimZ = COURT_CONSTANTS.RIM_Z - pz;
+          // On defense in 1v1, blend aim target slightly toward CPU ball-handler so rival never slips out of frame
+          const anchorTargetX = isPlayerDefending
+            ? THREE.MathUtils.lerp(COURT_CONSTANTS.RIM_X, defenderBrain.pos.x, 0.35)
+            : COURT_CONSTANTS.RIM_X;
+          const anchorTargetZ = isPlayerDefending
+            ? THREE.MathUtils.lerp(COURT_CONSTANTS.RIM_Z, defenderBrain.pos.z, 0.35)
+            : COURT_CONSTANTS.RIM_Z;
+
+          const toRimX = anchorTargetX - px;
+          const toRimZ = anchorTargetZ - pz;
           const rimDist = Math.hypot(toRimX, toRimZ) || 1;
           const fwdX = toRimX / rimDist;
           const fwdZ = toRimZ / rimDist;
@@ -2740,7 +5040,7 @@ export function BasketballScene({
           let sideOffset = mode === 'close' ? 0.44 : mode === 'wide' ? 0.68 : 0.56;
           let camHeight = mode === 'close' ? 1.62 : mode === 'wide' ? 2.08 : 1.58;
 
-          if (currentZonePoints === 3) {
+          if (currentZonePoints === 3 || isPlayerDefending) {
             backDist += 0.35;
             camHeight += 0.08;
           }
@@ -2777,9 +5077,13 @@ export function BasketballScene({
           let targetY = camHeight;
           let targetZ = pz - fwdZ * backDist + rightZ * sideOffset;
 
-          let lookX = px + fwdX * 5.2;
+          let lookX = isPlayerDefending
+            ? THREE.MathUtils.lerp(px + fwdX * 5.0, defenderBrain.pos.x, 0.38)
+            : px + fwdX * 5.2;
           let lookY = mode === 'close' ? 2.12 : mode === 'wide' ? 1.82 : 1.88;
-          let lookZ = pz + fwdZ * 5.2;
+          let lookZ = isPlayerDefending
+            ? THREE.MathUtils.lerp(pz + fwdZ * 5.0, defenderBrain.pos.z, 0.38)
+            : pz + fwdZ * 5.2;
 
           if (!hasBall && ballPhase === 'flying' && !ball.touchedFloor && !ballReturning) {
             const flightT = Math.min(1, ball.age / 0.85);
@@ -2811,7 +5115,9 @@ export function BasketballScene({
         sprintFovOffset = THREE.MathUtils.damp(sprintFovOffset, targetSprintFov, 7.5, rawDt);
         const viewFov =
           curState === 'title'
-            ? 60
+            ? lockerPreviewActiveRef.current
+              ? 46
+              : 60
             : cameraViewRef.current === 'close'
               ? 56
               : cameraViewRef.current === 'wide'
@@ -2872,6 +5178,8 @@ export function BasketballScene({
             isMoving: movementState.speed > 0.75,
             styleBonus: animSnap.crossoverStyleActive,
             stamina: movementState.stamina,
+            contestLevel: hasOpponent ? currentContestLevel : 'open',
+            ankleBreakerBuff: ankleBreakerBuffTimer > 0,
           });
           const meterVal = isChargingNow ? computeShotMeterValue(shotChargeSec) : 0;
           const meterAnchor = projectWorldToScreen({
@@ -2898,6 +5206,7 @@ export function BasketballScene({
             meterScreenY: meterAnchor.y,
           });
 
+          const ankleBuffActive = ankleBreakerBuffTimer > 0;
           staminaSyncTimer += rawDt;
           const staminaDelta = Math.abs(movementState.stamina - lastHudStamina);
           if (
@@ -2905,6 +5214,8 @@ export function BasketballScene({
             currentActionKind !== lastHudAction ||
             hasBall !== lastHudHasBall ||
             animSnap.crossoverStyleActive !== lastHudStyle ||
+            currentContestLevel !== lastHudContest ||
+            ankleBuffActive !== lastHudAnkleBuff ||
             (staminaSyncTimer >= 0.22 && staminaDelta >= 0.03)
           ) {
             lastHudZone = currentZonePoints;
@@ -2912,6 +5223,8 @@ export function BasketballScene({
             lastHudHasBall = hasBall;
             lastHudStyle = animSnap.crossoverStyleActive;
             lastHudStamina = movementState.stamina;
+            lastHudContest = currentContestLevel;
+            lastHudAnkleBuff = ankleBuffActive;
             staminaSyncTimer = 0;
             onHudSyncRef.current({
               zonePoints: currentZonePoints,
@@ -2919,12 +5232,16 @@ export function BasketballScene({
               hasBall,
               crossoverStyleActive: animSnap.crossoverStyleActive,
               stamina: movementState.stamina,
+              contestLevel: currentContestLevel,
+              ankleBreakerBuff: ankleBuffActive,
             });
           }
+
+          emitMatchStateIfChanged(false);
         }
       }
 
-      if (graphicsQualityRef.current === 'high' && !isSoftwareGl) {
+      if (isPostProcessingActive()) {
         composer.render();
       } else {
         renderer.render(scene, camera);

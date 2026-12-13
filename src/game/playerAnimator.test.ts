@@ -320,6 +320,49 @@ test('Rig enforces anatomical joint limits, exact sole grounding, ball floor con
     `Expected rim-hang grip near front rim z=-5.03, got z=${rimHangRightHand.z.toFixed(3)}`,
   );
 
+  // 5. Step 3 Defense & Ankle-Broken grounding / joint sanity
+  anim.resetAtPosition({ x: 0, y: 0, z: -2.0 }, 'DEF_STANCE');
+  for (let i = 0; i < 25; i++) {
+    anim.step(1 / 60, {
+      moveTier: 'jog',
+      speed: 2.8,
+      isHardCut: false,
+      hasBall: false,
+      isDefending: true,
+      isDefensiveSlide: true,
+      worldPos: { x: i * 0.03, y: 0, z: -2.0 },
+      facingYaw: 0,
+    });
+    checkFrame('DEF_SLIDE', false);
+  }
+  assert.equal(anim.getSnapshot().state, 'DEF_SLIDE');
+
+  assert.equal(anim.triggerDefReach(), true);
+  for (let i = 0; i < 20; i++) {
+    anim.step(1 / 60, { ...idleLoco(0, -2.0, false), isDefending: true });
+    checkFrame('DEF_REACH', false);
+  }
+
+  assert.equal(anim.triggerDefContest(), true);
+  for (let i = 0; i < 35; i++) {
+    anim.step(1 / 60, { ...idleLoco(0, -2.0, false), isDefending: true });
+    checkFrame('DEF_CONTEST', false);
+  }
+
+  assert.equal(anim.triggerDefBlock(), true);
+  for (let i = 0; i < 48; i++) {
+    anim.step(1 / 60, { ...idleLoco(0, -2.0, false), isDefending: true });
+    checkFrame('DEF_BLOCK', false);
+  }
+
+  assert.equal(anim.triggerAnkleBroken(), true);
+  assert.equal(anim.getSnapshot().state, 'ANKLE_BROKEN');
+  for (let i = 0; i < 110; i++) {
+    anim.step(1 / 60, { ...idleLoco(0, -2.0, false), isDefending: true });
+    checkFrame('ANKLE_BROKEN', false);
+  }
+  assert.equal(anim.getSnapshot().state, 'DEF_STANCE');
+
   rig.dispose();
 });
 

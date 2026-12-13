@@ -14,7 +14,31 @@ export type ShotResultKind = 'swish' | 'bank' | 'rim' | 'dunk' | 'miss';
 
 export type CameraViewMode = 'third_person' | 'close' | 'wide';
 
-export type JerseyKitId = 'sunset' | 'concrete' | 'night';
+export type CourtId = 'rooftop_sunset' | 'night_park' | 'beach_court' | 'indoor_hall';
+
+export type JerseyKitId = 'sunset' | 'concrete' | 'night' | 'tokyo' | 'ice';
+
+export type BallSkinId = 'classic' | 'black_gold' | 'ice_street' | 'volcano';
+
+export type HairStyleId = 'curls' | 'fade_braids' | 'short_crop';
+
+export type SneakerStyleId = 'match_kit' | 'crimson_volt' | 'triple_white' | 'obsidian_gold';
+
+export interface PlayerCustomization {
+  kitId: JerseyKitId;
+  jerseyNumber: number;
+  ballSkinId: BallSkinId;
+  hairStyle: HairStyleId;
+  headbandEnabled: boolean;
+  sneakerStyle: SneakerStyleId;
+}
+
+export type ReplayHighlightKind =
+  | 'dunk'
+  | 'ankle_breaker'
+  | 'block'
+  | 'three_swish'
+  | 'game_winner';
 
 export type ActionButtonKind = 'shoot' | 'layup' | 'dunk';
 
@@ -25,7 +49,7 @@ export type FintKind =
   | 'step_back'
   | 'spin_move';
 
-export type GraphicsQuality = 'high' | 'balanced';
+export type GraphicsQuality = 'auto' | 'high' | 'balanced';
 
 export type DunkStyle = 'tomahawk' | 'two_hand';
 
@@ -106,6 +130,7 @@ export interface PhysicsStepEvent {
 export interface HudSnapshot {
   state: GameState;
   mode: GameMode;
+  courtId: CourtId;
   difficulty: DifficultyLevel;
   targetPoints: MatchTargetPoints;
   arcadeWithDefender: boolean;
@@ -140,10 +165,19 @@ export interface HudSnapshot {
   hasThrownOnce: boolean;
   cameraView: CameraViewMode;
   kitId: JerseyKitId;
+  jerseyNumber: number;
+  ballSkinId: BallSkinId;
+  hairStyle: HairStyleId;
+  headbandEnabled: boolean;
+  sneakerStyle: SneakerStyleId;
   graphicsQuality: GraphicsQuality;
+  autoReducedQuality: boolean;
   crossoverStyleActive: boolean;
   zonePoints: 2 | 3;
   stamina: number;
   actionKind: ActionButtonKind;
   hasBall: boolean;
+  replayAvailable: boolean;
+  replayActive: boolean;
+  replayHighlightKind: ReplayHighlightKind | null;
 }

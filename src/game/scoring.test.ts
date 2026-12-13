@@ -66,13 +66,21 @@ test('localStorage records survive corrupted JSON and missing/invalid values', (
     getItem: () => '{not valid json!!!',
     setItem: () => {},
   };
-  assert.deepEqual(loadBestRecords(brokenStorage), { arcadeBest: 0, practiceBest: 0 });
+  const zeroRecords = {
+    arcadeBest: 0,
+    practiceBest: 0,
+    arcadeDefenderBest: 0,
+    oneVOneWins: 0,
+    oneVOneWinStreak: 0,
+    oneVOneBestStreak: 0,
+  };
+  assert.deepEqual(loadBestRecords(brokenStorage), zeroRecords);
 
   const weirdFieldsStorage: StorageLike = {
     getItem: () => JSON.stringify({ arcadeBest: -50, practiceBest: 'NaN' }),
     setItem: () => {},
   };
-  assert.deepEqual(loadBestRecords(weirdFieldsStorage), { arcadeBest: 0, practiceBest: 0 });
+  assert.deepEqual(loadBestRecords(weirdFieldsStorage), zeroRecords);
 
   const mem = new Map<string, string>();
   const mockStorage: StorageLike = {
@@ -81,9 +89,26 @@ test('localStorage records survive corrupted JSON and missing/invalid values', (
       mem.set(k, v);
     },
   };
-  saveBestRecords({ arcadeBest: 42.9, practiceBest: 19 }, mockStorage);
+  saveBestRecords(
+    {
+      arcadeBest: 42.9,
+      practiceBest: 19,
+      arcadeDefenderBest: 0,
+      oneVOneWins: 0,
+      oneVOneWinStreak: 0,
+      oneVOneBestStreak: 0,
+    },
+    mockStorage,
+  );
   assert.ok(mem.has(BEST_SCORE_STORAGE_KEY));
-  assert.deepEqual(loadBestRecords(mockStorage), { arcadeBest: 42, practiceBest: 19 });
+  assert.deepEqual(loadBestRecords(mockStorage), {
+    arcadeBest: 42,
+    practiceBest: 19,
+    arcadeDefenderBest: 0,
+    oneVOneWins: 0,
+    oneVOneWinStreak: 0,
+    oneVOneBestStreak: 0,
+  });
 });
 
 test('dunk increments dunks counter and 6-streak unlocks ЛЕГЕНДА x3 multiplier', () => {

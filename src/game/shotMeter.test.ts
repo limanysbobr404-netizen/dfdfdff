@@ -27,9 +27,34 @@ test('computeGreenWindow widens with style bonus and narrows under distance/move
     styleBonus: false,
     stamina: 0.1,
   });
+  const contested = computeGreenWindow({
+    distMeters: 4.5,
+    isMoving: false,
+    styleBonus: false,
+    stamina: 1,
+    contestLevel: 'contested',
+  });
+  const smothered = computeGreenWindow({
+    distMeters: 4.5,
+    isMoving: false,
+    styleBonus: false,
+    stamina: 1,
+    contestLevel: 'smothered',
+  });
+  const ankleBuffed = computeGreenWindow({
+    distMeters: 4.5,
+    isMoving: false,
+    styleBonus: false,
+    stamina: 1,
+    contestLevel: 'open',
+    ankleBreakerBuff: true,
+  });
 
   assert.ok(styled.halfWidth > calm.halfWidth);
   assert.ok(calm.halfWidth > tiredDeepPullup.halfWidth);
+  assert.ok(calm.halfWidth > contested.halfWidth);
+  assert.ok(contested.halfWidth > smothered.halfWidth);
+  assert.ok(ankleBuffed.halfWidth > calm.halfWidth);
 });
 
 test('Shot Meter progression, grading, and ballistic target solver behave consistently', () => {

@@ -1,17 +1,17 @@
 import type { GraphicsQuality } from './types';
 
-const GRAPHICS_STORAGE_KEY = 'court3d_graphics_quality_v1';
+const GRAPHICS_STORAGE_KEY = 'court3d_graphics_quality_v2';
 
 export function loadGraphicsQuality(): GraphicsQuality {
   try {
     const raw = window.localStorage.getItem(GRAPHICS_STORAGE_KEY);
-    if (raw === 'high' || raw === 'balanced') {
+    if (raw === 'auto' || raw === 'high' || raw === 'balanced') {
       return raw;
     }
   } catch {
     // ignore storage errors
   }
-  return 'high';
+  return 'auto';
 }
 
 export function saveGraphicsQuality(quality: GraphicsQuality): void {
@@ -23,10 +23,13 @@ export function saveGraphicsQuality(quality: GraphicsQuality): void {
 }
 
 export function getNextGraphicsQuality(cur: GraphicsQuality): GraphicsQuality {
-  return cur === 'high' ? 'balanced' : 'high';
+  if (cur === 'auto') return 'high';
+  if (cur === 'high') return 'balanced';
+  return 'auto';
 }
 
 export const GRAPHICS_QUALITY_LABELS: Record<GraphicsQuality, string> = {
+  auto: 'Авто',
   high: 'Высокое',
   balanced: 'Баланс',
 };

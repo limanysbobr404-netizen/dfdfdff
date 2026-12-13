@@ -314,6 +314,8 @@ export function tryTriggerAnkleBreaker(
   brain.velX = brain.ankleSlideVelX;
   brain.velZ = brain.ankleSlideVelZ;
   brain.lateralMomentum = 0;
+  brain.pendingJumpKind = 'none';
+  brain.reactionJumpDelayTimer = 0;
   return true;
 }
 
@@ -713,6 +715,8 @@ export function stepDefenderAI(
     brain.stealCooldownTimer <= 0 &&
     input.opponentAnimState !== 'HOLD_AIM' &&
     input.opponentAnimState !== 'JUMP_SHOT' &&
+    input.opponentAnimState !== 'FADEAWAY' &&
+    input.opponentAnimState !== 'LAYUP' &&
     input.opponentAnimState !== 'DUNK'
   ) {
     brain.stealCooldownTimer = tuning.stealIntervalSec;
